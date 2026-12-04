@@ -6,7 +6,7 @@ use crate::schema::CheckConstraint;
 use crate::security::policy::RowPolicy;
 use crate::translate::collate::can_have_collation;
 use crate::translate::emitter::Resolver;
-use crate::translate::expr::{walk_expr, WalkControl};
+use crate::translate::expr::{walk_expr, walk_expr_mut, WalkControl};
 use crate::translate::plan::BitSet;
 use crate::types::IOResult;
 use crate::types::IOResultOr;
@@ -2174,6 +2174,174 @@ pub fn visit_expr_with_subqueries<V: AstVisitor>(expr: &ast::Expr, visitor: &mut
                     visit_select(rhs, visitor)?;
                 }
                 _ => {}
+            }
+        }
+        Ok(control)
+    })?;
+    Ok(())
+}
+
+/// Walk all expressions in a SELECT statement, including subqueries, and let
+/// `func` change them. Visits the same parts in the same order as
+/// `visit_select` with the default `AstVisitor` settings.
+pub(crate) fn walk_select_expressions_mut<F>(select: &mut ast::Select, func: &mut F) -> Result<()>
+where
+    F: FnMut(&mut ast::Expr) -> Result<WalkControl>,
+{
+    for cte in select.with.iter_mut().flat_map(|with| &mut with.ctes) {
+        walk_select_expressions_mut(&mut cte.select, func)?;
+    }
+
+    walk_one_select_mut(&mut select.body.select, func)?;
+    for compound in &mut select.body.compounds {
+        walk_one_select_mut(&mut compound.select, func)?;
+    }
+
+    for sorted_col in &mut select.order_by {
+        walk_expr_with_subqueries_mut(&mut sorted_col.expr, func)?;
+    }
+
+    if let Some(limit) = &mut select.limit {
+        walk_expr_with_subqueries_mut(&mut limit.expr, func)?;
+        if let Some(offset) = &mut limit.offset {
+            walk_expr_with_subqueries_mut(offset, func)?;
+        }
+    }
+
+    Ok(())
+}
+
+fn walk_one_select_mut<F>(one_select: &mut ast::OneSelect, func: &mut F) -> Result<()>
+where
+    F: FnMut(&mut ast::Expr) -> Result<WalkControl>,
+{
+    match one_select {
+        ast::OneSelect::Select {
+            columns,
+            from,
+            where_clause,
+            group_by,
+            window_clause,
+            distinctness,
+        } => {
+            for column in columns {
+                if let ast::ResultColumn::Expr(expr, _) = column {
+                    walk_expr_with_subqueries_mut(expr, func)?;
+                }
+            }
+            if let Some(from_clause) = from {
+                walk_from_clause_mut(from_clause, func)?;
+            }
+
+            if let Some(where_expr) = where_clause {
+                walk_expr_with_subqueries_mut(where_expr, func)?;
+            }
+
+            if let Some(group_by) = group_by {
+                for expr in &mut group_by.exprs {
+                    walk_expr_with_subqueries_mut(expr, func)?;
+                }
+                if let Some(having_expr) = &mut group_by.having {
+                    walk_expr_with_subqueries_mut(having_expr, func)?;
+                }
+            }
+
+            for window_def in window_clause {
+                walk_window_mut(&mut window_def.window, func)?;
+            }
+
+            for expr in distinctness
+                .iter_mut()
+                .flat_map(|distinctness| distinctness.exprs_mut())
+            {
+                walk_expr_with_subqueries_mut(expr, func)?;
+            }
+        }
+        ast::OneSelect::Values(values) => {
+            for expr in values.iter_mut().flatten() {
+                walk_expr_with_subqueries_mut(expr, func)?;
+            }
+        }
+    }
+
+    Ok(())
+}
+
+fn walk_from_clause_mut<F>(from_clause: &mut ast::FromClause, func: &mut F) -> Result<()>
+where
+    F: FnMut(&mut ast::Expr) -> Result<WalkControl>,
+{
+    walk_select_table_mut(&mut from_clause.select, func)?;
+
+    for join in &mut from_clause.joins {
+        walk_select_table_mut(&mut join.table, func)?;
+
+        if let Some(ast::JoinConstraint::On(expr)) = &mut join.constraint {
+            walk_expr_with_subqueries_mut(expr, func)?;
+        }
+    }
+
+    Ok(())
+}
+
+fn walk_select_table_mut<F>(select_table: &mut ast::SelectTable, func: &mut F) -> Result<()>
+where
+    F: FnMut(&mut ast::Expr) -> Result<WalkControl>,
+{
+    match select_table {
+        ast::SelectTable::Table(..) => Ok(()),
+        ast::SelectTable::Select { select, .. } => walk_select_expressions_mut(select, func),
+        ast::SelectTable::Sub(from_clause, _) => walk_from_clause_mut(from_clause, func),
+        ast::SelectTable::TableCall(_, args, _) => {
+            for arg in args {
+                walk_expr_with_subqueries_mut(arg, func)?;
+            }
+            Ok(())
+        }
+    }
+}
+
+fn walk_window_mut<F>(window: &mut ast::Window, func: &mut F) -> Result<()>
+where
+    F: FnMut(&mut ast::Expr) -> Result<WalkControl>,
+{
+    for expr in &mut window.partition_by {
+        walk_expr_with_subqueries_mut(expr, func)?;
+    }
+
+    for sorted_col in &mut window.order_by {
+        walk_expr_with_subqueries_mut(&mut sorted_col.expr, func)?;
+    }
+
+    if let Some(frame_clause) = &mut window.frame_clause {
+        for bound in std::iter::once(&mut frame_clause.start).chain(&mut frame_clause.end) {
+            match bound {
+                ast::FrameBound::Following(expr) | ast::FrameBound::Preceding(expr) => {
+                    walk_expr_with_subqueries_mut(expr, func)?;
+                }
+                ast::FrameBound::CurrentRow
+                | ast::FrameBound::UnboundedFollowing
+                | ast::FrameBound::UnboundedPreceding => {}
+            }
+        }
+    }
+
+    Ok(())
+}
+
+/// Walk an expression and the subqueries in it, and let `func` change them.
+pub(crate) fn walk_expr_with_subqueries_mut<F>(expr: &mut ast::Expr, func: &mut F) -> Result<()>
+where
+    F: FnMut(&mut ast::Expr) -> Result<WalkControl>,
+{
+    walk_expr_mut(expr, &mut |e: &mut ast::Expr| {
+        let control = func(e)?;
+        if matches!(control, WalkControl::Continue) {
+            if let ast::Expr::Subquery(select)
+            | ast::Expr::Exists(select)
+            | ast::Expr::InSelect { rhs: select, .. } = e
+            {
+                walk_select_expressions_mut(select, func)?;
             }
         }
         Ok(control)

@@ -28,14 +28,16 @@ use crate::schema::{
 use crate::storage::pager::CreateBTreeFlags;
 use crate::translate::emitter::Resolver;
 use crate::translate::expr::functions::{names_mangled_sequence, qualify_sequence_argument};
-use crate::translate::expr::{walk_expr_mut, WalkControl};
+use crate::translate::expr::WalkControl;
 use crate::translate::schema;
 use crate::translate::schema::{
     emit_delete_sequence_backing_table_row, emit_schema_entry, open_sqlite_schema_for_write,
     SchemaEntryType,
 };
-use crate::translate::trigger_exec::rewrite_select_expressions;
-use crate::util::{escape_sql_string_literal, normalize_ident};
+use crate::util::{
+    escape_sql_string_literal, normalize_ident, walk_expr_with_subqueries_mut,
+    walk_select_expressions_mut,
+};
 use crate::vdbe::builder::{CursorType, ProgramBuilder};
 use crate::vdbe::insn::{
     to_u32, AddSequenceData, CmpInsFlags, Cookie, InsertFlags, Insn, RegisterOrLiteral,
@@ -1486,14 +1488,8 @@ fn bind_sequence_names_in_column_constraints(
 
 fn bind_sequence_names(expr: &mut ast::Expr, resolver: &Resolver) -> Result<bool> {
     let mut bound = false;
-    walk_expr_mut(expr, &mut |expr: &mut ast::Expr| {
+    walk_expr_with_subqueries_mut(expr, &mut |expr: &mut ast::Expr| {
         bound |= bind_sequence_call(expr, resolver);
-        if let ast::Expr::Subquery(select)
-        | ast::Expr::Exists(select)
-        | ast::Expr::InSelect { rhs: select, .. } = expr
-        {
-            bound |= bind_sequence_names_in_select(select, resolver)?;
-        }
         Ok(WalkControl::Continue)
     })?;
     Ok(bound)
@@ -1501,9 +1497,9 @@ fn bind_sequence_names(expr: &mut ast::Expr, resolver: &Resolver) -> Result<bool
 
 fn bind_sequence_names_in_select(select: &mut ast::Select, resolver: &Resolver) -> Result<bool> {
     let mut bound = false;
-    rewrite_select_expressions(select, &mut |expr: &mut ast::Expr| {
+    walk_select_expressions_mut(select, &mut |expr: &mut ast::Expr| {
         bound |= bind_sequence_call(expr, resolver);
-        Ok(())
+        Ok(WalkControl::Continue)
     })?;
     Ok(bound)
 }
