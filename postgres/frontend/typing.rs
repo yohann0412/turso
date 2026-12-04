@@ -284,7 +284,12 @@ fn custom_operator_type(
     types: &[ExprType],
     typer: &ExprTyper,
 ) -> Option<ExprType> {
-    match typer.operator_call_result(expr, types) {
+    let result = match typer.operator_call_result(expr, types) {
+        Ok(Some(result)) => Ok(Some(result)),
+        Ok(None) => typer.chosen_operator_result(expr, types),
+        Err(error) => Err(error),
+    };
+    match result {
         Ok(Some(result)) => Some(call_result_type(&result, typer.schema())),
         Ok(None) => None,
         Err(_) => Some(ExprType::Unknown),
@@ -627,7 +632,7 @@ fn call_result_type(type_name: &ast::Type, schema: &Schema) -> ExprType {
             type_def: Arc::clone(type_def),
             params: Vec::new(),
         },
-        None => cast_type(type_name, schema),
+        None => ExprType::Unknown,
     }
 }
 

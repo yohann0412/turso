@@ -34,6 +34,17 @@ pub(crate) struct Operator {
     pub can_hash: bool,
 }
 
+/// The type of the value that the operator of `row` gives.
+fn result_of(row: &Operator) -> ast::Type {
+    ast::Type {
+        name: pg_type_name(row.result)
+            .expect("a row names types of pg_type")
+            .to_string(),
+        size: None,
+        array_dimensions: 0,
+    }
+}
+
 /// PostgreSQL's choice of an operator named `op` for operands of these types
 /// (`oper_select` in parse_oper.c), as far as the rows of `OPERATORS` decide
 /// it:
@@ -156,6 +167,7 @@ pub(crate) fn choose_operator(op: &str, operands: &[OperandType]) -> Result<Oper
     check_number_literal(literal, ty)?;
     Ok(OperatorChoice::Chosen(ChosenOperator {
         id: row.oid,
+        result: result_of(row),
         operands: vec![ty.cast_to.clone(), ty.cast_to.clone()],
         cast_operands: vec![],
         function: operator_function(op, &[ty, ty]),
@@ -228,6 +240,7 @@ fn enum_concatenation(operands: &[OperandType]) -> Option<OperatorChoice> {
     };
     Some(OperatorChoice::Chosen(ChosenOperator {
         id: if enum_is_left { 2780 } else { 2779 },
+        result: text.clone(),
         operands: vec![text.clone(), text],
         cast_operands: vec![enum_is_left, !enum_is_left],
         function: None,
@@ -270,6 +283,7 @@ fn choose_like(op: &str, operands: &[OperandType]) -> Result<OperatorChoice> {
         .expect("OPERATORS has the row of the operator for text");
     Ok(OperatorChoice::Chosen(ChosenOperator {
         id: row.oid,
+        result: result_of(row),
         operands: vec![],
         cast_operands: vec![],
         function: Some(OperatorFunction {
@@ -345,6 +359,7 @@ fn jsonb_delete_choice(right: &OperandType) -> Result<OperatorChoice> {
     };
     Ok(OperatorChoice::Chosen(ChosenOperator {
         id: row.oid,
+        result: result_of(row),
         operands: vec![jsonb.clone(), right_type],
         cast_operands: vec![false, cast_right],
         function: Some(OperatorFunction {
@@ -459,6 +474,7 @@ fn bytea_operator_choice(op: &str, types: &[Option<Checked>]) -> Option<Result<O
     };
     Some(Ok(OperatorChoice::Chosen(ChosenOperator {
         id: if bytea_is_left { 2780 } else { 2779 },
+        result: text.clone(),
         operands: vec![text.clone(), text],
         cast_operands: vec![bytea_is_left, !bytea_is_left],
         function: None,
@@ -517,6 +533,7 @@ fn date_and_timestamp_comparison(op: &str, types: &[Option<Checked>]) -> Option<
     };
     Some(OperatorChoice::Chosen(ChosenOperator {
         id: row.oid,
+        result: result_of(row),
         operands: vec![common_type.clone(), common_type],
         cast_operands: vec![left.oid == DATE, right.oid == DATE],
         function: None,
@@ -536,6 +553,7 @@ fn same_type_comparison(
         .find(|row| row.name == op && row.left == known.oid && row.right == known.oid)?;
     Some(OperatorChoice::Chosen(ChosenOperator {
         id: row.oid,
+        result: result_of(row),
         operands: vec![known.cast_to.clone(), known.cast_to.clone()],
         cast_operands: vec![left_is_unknown, !left_is_unknown],
         function: None,
@@ -577,6 +595,7 @@ fn mac_address_operator_choice(
     }
     Some(Ok(OperatorChoice::Chosen(ChosenOperator {
         id: row.oid,
+        result: result_of(row),
         operands: vec![ty.cast_to.clone(), ty.cast_to.clone()],
         cast_operands: vec![],
         function: None,
@@ -649,6 +668,7 @@ fn network_operator_choice(op: &str, types: &[Option<Checked>]) -> Result<Operat
         });
     Ok(OperatorChoice::Chosen(ChosenOperator {
         id: row.oid,
+        result: result_of(row),
         operands,
         cast_operands: types.iter().map(Option::is_none).collect(),
         function,
@@ -696,6 +716,7 @@ fn bytea_row_choice(row: &Operator) -> OperatorChoice {
     });
     OperatorChoice::Chosen(ChosenOperator {
         id: row.oid,
+        result: result_of(row),
         operands: vec![bytea.clone(), bytea],
         cast_operands: vec![],
         function,
@@ -756,6 +777,7 @@ fn implicit_cast_choice(op: &str, types: &[Option<Checked>]) -> Option<OperatorC
     };
     Some(OperatorChoice::Chosen(ChosenOperator {
         id: row.oid,
+        result: result_of(row),
         operands: vec![wanted(row.left), wanted(row.right)],
         cast_operands,
         function: None,
@@ -863,6 +885,7 @@ fn operator_function_choice(op: &str, types: &[Option<Checked>]) -> OperatorChoi
         .expect("an operator function is the oprcode of a row");
     OperatorChoice::Chosen(ChosenOperator {
         id: row.oid,
+        result: result_of(row),
         operands: types.iter().map(|ty| ty.cast_to.clone()).collect(),
         cast_operands: vec![],
         function: Some(function),
@@ -1074,6 +1097,7 @@ pub(crate) fn choose_list_operator(
     }
     Ok(Some(OperatorChoice::Chosen(ChosenOperator {
         id: row.oid,
+        result: result_of(row),
         operands: vec![ty.cast_to.clone(); operands.len()],
         cast_operands: types
             .iter()
