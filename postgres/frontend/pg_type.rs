@@ -26,6 +26,7 @@ mod operator_function;
 mod regclass;
 mod regtype;
 mod text;
+mod unknown;
 mod uuid;
 mod varchar;
 mod vector;
@@ -143,6 +144,7 @@ impl BuiltInType {
     pub(crate) fn typtype(&self) -> &'static str {
         match self.support {
             Support::Pseudo(_) => "p",
+            Support::Registered(ty) if ty.is_pseudo() => "p",
             Support::Registered(_) => "b",
         }
     }
@@ -265,7 +267,7 @@ macro_rules! built_in_types {
 /// another type without reading its text, such as point, xml or money, and a
 /// type that it refuses as the type of a column, such as interval or time,
 /// has no row.
-pub(crate) static BUILT_IN_TYPES: [BuiltInType; 29] = built_in_types! {
+pub(crate) static BUILT_IN_TYPES: [BuiltInType; 30] = built_in_types! {
     (16, "bool", "B", true, 1, true, "c", "p", 1000, ",", Support::Registered(&boolean::Boolean), InformationSchemaFacts::None),
     (17, "bytea", "U", false, -1, false, "i", "x", 1001, ",", Support::Registered(&bytea::Bytea), InformationSchemaFacts::None),
     (19, "name", "S", false, 64, false, "c", "p", 1003, ",", Support::Registered(&name::Name), InformationSchemaFacts::None),
@@ -297,6 +299,7 @@ pub(crate) static BUILT_IN_TYPES: [BuiltInType; 29] = built_in_types! {
     (1700, "numeric", "N", false, -1, false, "i", "m", 1231, ",", Support::Registered(&NumericType), InformationSchemaFacts::Numeric),
     (2205, "regclass", "N", false, 4, true, "i", "p", 2210, ",", Support::Registered(&oid_alias::OidAlias::RegClass), InformationSchemaFacts::None),
     (2206, "regtype", "N", false, 4, true, "i", "p", 2211, ",", Support::Registered(&oid_alias::OidAlias::RegType), InformationSchemaFacts::None),
+    (705, "unknown", "X", false, -2, false, "c", "p", 0, ",", Support::Registered(&unknown::Unknown), InformationSchemaFacts::None),
     (2278, "void", "P", false, 4, true, "i", "p", 0, ",", Support::Pseudo(FormatName::Plain("void")), InformationSchemaFacts::None),
     (2776, "anynonarray", "P", false, 4, true, "i", "p", 0, ",", Support::Pseudo(FormatName::Plain("anynonarray")), InformationSchemaFacts::None),
     (2950, "uuid", "U", false, 16, false, "c", "p", 2951, ",", Support::Registered(&uuid::Uuid), InformationSchemaFacts::None),
@@ -491,7 +494,7 @@ fn only_postgres_has_type(typname: &str) -> bool {
 }
 
 /// FIXME(pg-catalog): These are the types of `pg_catalog` in PostgreSQL 18 that have no row in `BUILT_IN_TYPES`, so that a name of one is refused as not supported and not as a type that does not exist. A name leaves this list when its type gets a row.
-const TYPES_ONLY_POSTGRES_HAS: [&str; 82] = [
+const TYPES_ONLY_POSTGRES_HAS: [&str; 81] = [
     "time",
     "timetz",
     "point",
@@ -567,7 +570,6 @@ const TYPES_ONLY_POSTGRES_HAS: [&str; 82] = [
     "anycompatiblearray",
     "anycompatiblenonarray",
     "anycompatiblerange",
-    "unknown",
     "int4range",
     "numrange",
     "tsrange",
