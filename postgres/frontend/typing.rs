@@ -12,8 +12,43 @@ use turso_core::{Numeric, Value};
 
 /// The type of `expr`. `expr` has no parentheses, unary plus or COLLATE around it.
 pub fn type_of(expr: &ast::Expr, typer: &ExprTyper) -> ExprType {
+    registered_equivalent(type_of_expression(expr, typer), typer)
+}
+
+/// `ty` with each engine type replaced by the registered type that PostgreSQL
+/// gives the same values. An engine integer is int4, the integer that the
+/// engine described before.
+///
+/// FIXME(registered-types): The rules that choose the common type of a CASE,
+/// a COALESCE or a UNION are those of SQLite, and give engine types. Once the
+/// dialect chooses every common type, and errors where PostgreSQL does, no
+/// rule gives an engine type and this goes away.
+fn registered_equivalent(ty: ExprType, typer: &ExprTyper) -> ExprType {
+    match ty {
+        ExprType::Builtin(builtin) => match builtin {
+            BuiltinType::Integer => registered(typer, "int4"),
+            BuiltinType::Boolean => registered(typer, "bool"),
+            BuiltinType::Real => registered(typer, "float8"),
+            BuiltinType::Decimal => registered(typer, "numeric"),
+            BuiltinType::Text => registered(typer, "text"),
+            BuiltinType::Blob => registered(typer, "bytea"),
+            BuiltinType::Numeric | BuiltinType::Any => ty,
+        },
+        ExprType::Array {
+            element,
+            dimensions,
+        } => ExprType::array(registered_equivalent(*element, typer), dimensions),
+        other => other,
+    }
+}
+
+fn type_of_expression(expr: &ast::Expr, typer: &ExprTyper) -> ExprType {
     match expr {
         ast::Expr::Literal(literal) => literal_type(literal, typer),
+        // FIXME(registered-types): A column of a catalog that the frontend writes by
+        // hand has the SQLite type of its CREATE TABLE, and its affinity gives the
+        // engine type. Once every catalog declares the types of PostgreSQL, a column
+        // has a registered type, and one that has none is an error.
         ast::Expr::Column { table, column, .. } => typer
             .column_reference_type(*table, *column)
             .unwrap_or_else(|| typer.affinity_type(expr)),
@@ -117,9 +152,11 @@ pub fn type_of(expr: &ast::Expr, typer: &ExprTyper) -> ExprType {
         ast::Expr::Raise(..) => ExprType::Null,
         // Expressions whose value is never a custom-type value. SQLite's affinity
         // gives their built-in type.
-        ast::Expr::FunctionCallStar { .. }
+        ast::Expr::FunctionCallStar { name, .. } => {
+            proc_result_type(name.as_str(), 0, typer).unwrap_or_else(|| typer.affinity_type(expr))
+        }
         // `CAST(x AS)`, a SQLite cast with no type name.
-        | ast::Expr::Cast {
+        ast::Expr::Cast {
             type_name: None, ..
         } => typer.affinity_type(expr),
         ast::Expr::Id(name) | ast::Expr::Name(name) => typer.name_type(name.as_str()),
@@ -254,7 +291,24 @@ fn custom_operator_type(
     }
 }
 
+/// The type that every row of `pg_proc` named `name` with `arg_count` arguments
+/// returns, when they all return the same registered type.
+fn proc_result_type(name: &str, arg_count: usize, typer: &ExprTyper) -> Option<ExprType> {
+    let mut rows = crate::procs::PROCS
+        .iter()
+        .filter(|row| row.name.eq_ignore_ascii_case(name))
+        .filter(|row| row.variadic_type != 0 || row.arg_types.len() == arg_count);
+    let result = rows.next()?.result;
+    if rows.any(|row| row.result != result) {
+        return None;
+    }
+    typer.registered_type(crate::catalog::pg_type_name(result)?)
+}
+
 fn function_type(name: &ast::Name, args: &[Box<ast::Expr>], typer: &ExprTyper) -> ExprType {
+    if let Some(ty) = proc_result_type(name.as_str(), args.len(), typer) {
+        return ty;
+    }
     let Ok(Some(func)) = typer.resolve_function(name.as_str(), args.len()) else {
         return ExprType::Builtin(BuiltinType::Any);
     };
