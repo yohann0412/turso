@@ -22,7 +22,7 @@ use super::{
         TableReferences,
     },
     planner::TableMask,
-    trigger_exec::{get_triggers_including_temp, has_triggers_including_temp},
+    trigger_exec::{get_triggers_including_temp, has_triggers_including_temp, TriggerRows},
     window::WindowMetadata,
 };
 use crate::alloc::{TryClone, TursoIteratorExt};
@@ -199,6 +199,11 @@ pub struct Resolver<'a> {
     /// Who prepared the statement being compiled: the connection's user or
     /// the engine. Every caller of [`Resolver::new`] says which.
     pub(crate) origin: StatementOrigin,
+    /// The NEW and OLD rows of the trigger whose WHEN clause or body is
+    /// being compiled. The binder reads them for a name such as `new.x`.
+    /// A fork shares the same rows and the same parameter allocator, because
+    /// it compiles part of the same statement.
+    pub(crate) trigger_rows: Option<Rc<TriggerRows>>,
 }
 
 /// The column a register stands for in [Resolver::register_columns].
@@ -455,6 +460,7 @@ impl<'a> Resolver<'a> {
             role_is_not_superuser: false,
             row_security_role,
             origin,
+            trigger_rows: None,
         }
     }
 
@@ -508,6 +514,7 @@ impl<'a> Resolver<'a> {
             role_is_not_superuser: self.role_is_not_superuser,
             row_security_role: self.row_security_role,
             origin: self.origin,
+            trigger_rows: self.trigger_rows.clone(),
         }
     }
 
@@ -531,6 +538,7 @@ impl<'a> Resolver<'a> {
             role_is_not_superuser: self.role_is_not_superuser,
             row_security_role: self.row_security_role,
             origin: self.origin,
+            trigger_rows: self.trigger_rows.clone(),
         }
     }
 
@@ -647,6 +655,21 @@ impl<'a> Resolver<'a> {
             });
         let result = f(self);
         *self.catalog.database_scope.borrow_mut() = previous;
+        result
+    }
+
+    /// Runs `f` with `rows` as the trigger rows, and then restores the rows
+    /// that were there before. A nested trigger has its own NEW and OLD rows,
+    /// so its WHEN clause and its body must not read the rows of the trigger
+    /// that fires it.
+    pub(crate) fn with_trigger_rows<T>(
+        &mut self,
+        rows: Option<Rc<TriggerRows>>,
+        f: impl FnOnce(&mut Self) -> T,
+    ) -> T {
+        let previous = std::mem::replace(&mut self.trigger_rows, rows);
+        let result = f(self);
+        self.trigger_rows = previous;
         result
     }
 

@@ -352,12 +352,18 @@ fn try_match_index_method_pattern(
     // A bind error means "the pattern does not match": the index method
     // wrote the pattern for its own index, so a name that does not bind
     // against this table cannot be part of the query, and the query
-    // then uses a plan with no index method.
+    // then uses a plan with no index method. The pattern is not text of a
+    // trigger body that runs the query, so `new.x` in it must not read a
+    // trigger row.
+    let pattern_scope = BindScope {
+        hides_trigger_rows: true,
+        ..BindScope::default()
+    };
     let mut tables = TableReferences::new(vec![table.clone()], vec![]);
     let mut result_columns = Vec::new();
     for column in columns.iter_mut() {
         if let ast::ResultColumn::Expr(e, alias) = column {
-            bind_and_rewrite_expr(e, Some(&mut tables), &BindScope::default(), resolver).ok()?;
+            bind_and_rewrite_expr(e, Some(&mut tables), &pattern_scope, resolver).ok()?;
             if let Some(ast::As::As(alias)) = alias {
                 result_columns.push(ResultSetColumn {
                     expr: (**e).clone(),
@@ -377,7 +383,7 @@ fn try_match_index_method_pattern(
         let scope = BindScope {
             aliases: names.aliases,
             aliases_before_columns: is_name,
-            ..BindScope::default()
+            ..pattern_scope
         };
         bind_and_rewrite_expr(&mut column.expr, Some(&mut tables), &scope, resolver).ok()?;
     }
@@ -385,7 +391,7 @@ fn try_match_index_method_pattern(
         let names = clause_visibility(resolver, ClauseKind::Where, false, &result_columns);
         let scope = BindScope {
             aliases: names.aliases,
-            ..BindScope::default()
+            ..pattern_scope
         };
         bind_and_rewrite_expr(pattern_where, Some(&mut tables), &scope, resolver).ok()?;
     }

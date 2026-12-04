@@ -1613,14 +1613,18 @@ fn emit_fk_action_subprogram(
         // Foreign-key actions see every row and need no privileges, as in
         // PostgreSQL, so a cascading delete also removes the rows that
         // row-level security hides from the role whose delete started it.
-        resolver.as_superuser(|resolver| {
-            translate_inner(
-                stmt,
-                resolver,
-                &mut subprogram_builder,
-                connection,
-                description,
-            )
+        // The action is not part of the trigger body that fires it, so
+        // `new.x` and `old.x` in the action do not read that trigger's rows.
+        resolver.with_trigger_rows(None, |resolver| {
+            resolver.as_superuser(|resolver| {
+                translate_inner(
+                    stmt,
+                    resolver,
+                    &mut subprogram_builder,
+                    connection,
+                    description,
+                )
+            })
         })?;
         subprogram_builder.epilogue(resolver.schema());
         let built = build_program(subprogram_builder, connection, true, description)?;
