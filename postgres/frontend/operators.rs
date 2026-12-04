@@ -64,6 +64,9 @@ pub(crate) fn choose_operator(op: &str, operands: &[OperandType]) -> Result<Oper
     if matches!(op, "~~" | "~~*") {
         return choose_like(op, operands);
     }
+    if matches!(op, "~" | "!~" | "~*" | "!~*") && operands.len() == 2 {
+        return choose_regex_match(op, operands);
+    }
     if let Some(choice) = jsonb_operator_choice(op, operands) {
         return choice;
     }
@@ -258,6 +261,40 @@ fn text_type() -> ast::Type {
         size: None,
         array_dimensions: 0,
     }
+}
+
+/// The choice of `~`, `!~`, `~*` and `!~*`, the regular expression matches,
+/// which the engine's regexp() runs. PostgreSQL has rows for name, text and
+/// bpchar on the left and text on the right, so an operand of another type
+/// finds no operator, and one that casts to text is cast.
+fn choose_regex_match(op: &str, operands: &[OperandType]) -> Result<OperatorChoice> {
+    let Some(types) = checked_operand_types(operands) else {
+        return Ok(OperatorChoice::LeftToTheEngine);
+    };
+    let oids: Vec<Option<i64>> = types
+        .iter()
+        .map(|ty| ty.as_ref().map(|ty| ty.oid))
+        .collect();
+    check_operator(op, &oids, text_is_a_guess(&types))?;
+    let cast_operands = match implicit_cast_choice(op, &types)? {
+        Some(OperatorChoice::Chosen(chosen)) => chosen.cast_operands,
+        _ => vec![],
+    };
+    let converts = cast_operands.contains(&true);
+    let row = OPERATORS
+        .iter()
+        .find(|row| row.name == op && row.left == TEXT && row.right == TEXT)
+        .expect("OPERATORS has the row of the operator for text");
+    Ok(OperatorChoice::Chosen(ChosenOperator {
+        id: row.oid,
+        operands: if converts {
+            vec![text_type(), text_type()]
+        } else {
+            vec![]
+        },
+        cast_operands: if converts { cast_operands } else { vec![] },
+        function: None,
+    }))
 }
 
 /// The choice of `~~`, which is `LIKE`, and of `~~*`, which is `ILIKE`. The
@@ -1959,6 +1996,8 @@ pub(crate) const OPERATORS: &[Operator] = operators![
     (824, "*", INT2, INT8, INT8, 820, 0, false, false),
     (825, "/", INT2, INT8, INT8, 0, 0, false, false),
     (1054, "=", BPCHAR, BPCHAR, BOOL, 1054, 1057, true, true),
+    (1055, "~", BPCHAR, TEXT, BOOL, 0, 1056, false, false),
+    (1056, "!~", BPCHAR, TEXT, BOOL, 0, 1055, false, false),
     (1057, "<>", BPCHAR, BPCHAR, BOOL, 1057, 1054, false, false),
     (1058, "<", BPCHAR, BPCHAR, BOOL, 1060, 1061, false, false),
     (1059, "<=", BPCHAR, BPCHAR, BOOL, 1061, 1060, false, false),
@@ -2019,6 +2058,8 @@ pub(crate) const OPERATORS: &[Operator] = operators![
     (1227, "!~*", NAME, TEXT, BOOL, 0, 1226, false, false),
     (1228, "~*", TEXT, TEXT, BOOL, 0, 1229, false, false),
     (1229, "!~*", TEXT, TEXT, BOOL, 0, 1228, false, false),
+    (1234, "~*", BPCHAR, TEXT, BOOL, 0, 1235, false, false),
+    (1235, "!~*", BPCHAR, TEXT, BOOL, 0, 1234, false, false),
     (1320, "=", TIMESTAMPTZ, TIMESTAMPTZ, BOOL, 1320, 1321, true, true),
     (1321, "<>", TIMESTAMPTZ, TIMESTAMPTZ, BOOL, 1321, 1320, false, false),
     (1322, "<", TIMESTAMPTZ, TIMESTAMPTZ, BOOL, 1324, 1325, false, false),

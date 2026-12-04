@@ -1237,6 +1237,7 @@ impl WriteSql for LikeOperator {
             Self::Like => "LIKE",
             Self::Match => "MATCH",
             Self::Regexp => "REGEXP",
+            Self::RegexpIgnoreCase => "~*",
         })
     }
 }

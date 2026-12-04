@@ -4286,7 +4286,7 @@ impl Optimizable for ast::Expr {
             Expr::InTable { .. } => false,
             Expr::IsNull(..) => true,
             Expr::Like {
-                op: ast::LikeOperator::Regexp,
+                op: ast::LikeOperator::Regexp | ast::LikeOperator::RegexpIgnoreCase,
                 ..
             } => false,
             Expr::Like {

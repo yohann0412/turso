@@ -78,7 +78,7 @@ pub fn type_of(expr: &ast::Expr, typer: &ExprTyper) -> ExprType {
         } => ExprType::Builtin(BuiltinType::Boolean),
         // `x REGEXP p` calls regexp(p, x), which an extension may define.
         ast::Expr::Like {
-            op: ast::LikeOperator::Regexp,
+            op: ast::LikeOperator::Regexp | ast::LikeOperator::RegexpIgnoreCase,
             lhs,
             rhs,
             ..

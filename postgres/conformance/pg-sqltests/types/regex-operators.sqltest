@@ -1,0 +1,597 @@
+@database :memory:
+
+test match-char {
+    select 'r'::"char" ~ 'r'
+}
+expect {
+    t
+}
+
+test no-match-char {
+    select 'r'::"char" !~ 'r'
+}
+expect {
+    f
+}
+
+test match-i-char {
+    select 'r'::"char" ~* 'R'
+}
+expect {
+    t
+}
+
+test no-match-i-char {
+    select 'r'::"char" !~* 'R'
+}
+expect {
+    f
+}
+
+test similar-char {
+    select 'r'::"char" similar to 'r'
+}
+expect {
+    t
+}
+
+test not-similar-char {
+    select 'r'::"char" not similar to 'r'
+}
+expect {
+    f
+}
+
+test match-bpchar {
+    select 'r'::bpchar ~ 'r'
+}
+expect {
+    t
+}
+
+test no-match-bpchar {
+    select 'r'::bpchar !~ 'r'
+}
+expect {
+    f
+}
+
+test match-i-bpchar {
+    select 'r'::bpchar ~* 'R'
+}
+expect {
+    t
+}
+
+test no-match-i-bpchar {
+    select 'r'::bpchar !~* 'R'
+}
+expect {
+    f
+}
+
+test similar-bpchar {
+    select 'r'::bpchar similar to 'r'
+}
+expect {
+    t
+}
+
+test not-similar-bpchar {
+    select 'r'::bpchar not similar to 'r'
+}
+expect {
+    f
+}
+
+test match-varchar {
+    select 'r'::varchar ~ 'r'
+}
+expect {
+    t
+}
+
+test no-match-varchar {
+    select 'r'::varchar !~ 'r'
+}
+expect {
+    f
+}
+
+test match-i-varchar {
+    select 'r'::varchar ~* 'R'
+}
+expect {
+    t
+}
+
+test no-match-i-varchar {
+    select 'r'::varchar !~* 'R'
+}
+expect {
+    f
+}
+
+test similar-varchar {
+    select 'r'::varchar similar to 'r'
+}
+expect {
+    t
+}
+
+test not-similar-varchar {
+    select 'r'::varchar not similar to 'r'
+}
+expect {
+    f
+}
+
+test match-name {
+    select 'r'::name ~ 'r'
+}
+expect {
+    t
+}
+
+test no-match-name {
+    select 'r'::name !~ 'r'
+}
+expect {
+    f
+}
+
+test match-i-name {
+    select 'r'::name ~* 'R'
+}
+expect {
+    t
+}
+
+test no-match-i-name {
+    select 'r'::name !~* 'R'
+}
+expect {
+    f
+}
+
+test similar-name {
+    select 'r'::name similar to 'r'
+}
+expect {
+    t
+}
+
+test not-similar-name {
+    select 'r'::name not similar to 'r'
+}
+expect {
+    f
+}
+
+test match-text {
+    select 'r'::text ~ 'r'
+}
+expect {
+    t
+}
+
+test no-match-text {
+    select 'r'::text !~ 'r'
+}
+expect {
+    f
+}
+
+test match-i-text {
+    select 'r'::text ~* 'R'
+}
+expect {
+    t
+}
+
+test no-match-i-text {
+    select 'r'::text !~* 'R'
+}
+expect {
+    f
+}
+
+test similar-text {
+    select 'r'::text similar to 'r'
+}
+expect {
+    t
+}
+
+test not-similar-text {
+    select 'r'::text not similar to 'r'
+}
+expect {
+    f
+}
+
+test match-unknown {
+    select 'r' ~ 'r'
+}
+expect {
+    t
+}
+
+test no-match-unknown {
+    select 'r' !~ 'r'
+}
+expect {
+    f
+}
+
+test match-i-unknown {
+    select 'r' ~* 'R'
+}
+expect {
+    t
+}
+
+test no-match-i-unknown {
+    select 'r' !~* 'R'
+}
+expect {
+    f
+}
+
+test similar-unknown {
+    select 'r' similar to 'r'
+}
+expect {
+    t
+}
+
+test not-similar-unknown {
+    select 'r' not similar to 'r'
+}
+expect {
+    f
+}
+
+test match-date {
+    select '2020-01-01'::date ~ 'r'
+}
+@sqlstate 42883
+expect error {
+    operator does not exist: date ~ unknown
+}
+
+test no-match-date {
+    select '2020-01-01'::date !~ 'r'
+}
+@sqlstate 42883
+expect error {
+    operator does not exist: date !~ unknown
+}
+
+test match-i-date {
+    select '2020-01-01'::date ~* 'R'
+}
+@sqlstate 42883
+expect error {
+    operator does not exist: date ~\* unknown
+}
+
+test no-match-i-date {
+    select '2020-01-01'::date !~* 'R'
+}
+@sqlstate 42883
+expect error {
+    operator does not exist: date !~\* unknown
+}
+
+test similar-date {
+    select '2020-01-01'::date similar to 'r'
+}
+@sqlstate 42883
+expect error {
+    operator does not exist: date ~ text
+}
+
+test not-similar-date {
+    select '2020-01-01'::date not similar to 'r'
+}
+@sqlstate 42883
+expect error {
+    operator does not exist: date !~ text
+}
+
+test match-int4 {
+    select 1::int4 ~ 'r'
+}
+@sqlstate 42883
+expect error {
+    operator does not exist: integer ~ unknown
+}
+
+test no-match-int4 {
+    select 1::int4 !~ 'r'
+}
+@sqlstate 42883
+expect error {
+    operator does not exist: integer !~ unknown
+}
+
+test match-i-int4 {
+    select 1::int4 ~* 'R'
+}
+@sqlstate 42883
+expect error {
+    operator does not exist: integer ~\* unknown
+}
+
+test no-match-i-int4 {
+    select 1::int4 !~* 'R'
+}
+@sqlstate 42883
+expect error {
+    operator does not exist: integer !~\* unknown
+}
+
+test similar-int4 {
+    select 1::int4 similar to 'r'
+}
+@sqlstate 42883
+expect error {
+    operator does not exist: integer ~ text
+}
+
+test not-similar-int4 {
+    select 1::int4 not similar to 'r'
+}
+@sqlstate 42883
+expect error {
+    operator does not exist: integer !~ text
+}
+
+test match-numeric {
+    select 1::numeric ~ 'r'
+}
+@sqlstate 42883
+expect error {
+    operator does not exist: numeric ~ unknown
+}
+
+test no-match-numeric {
+    select 1::numeric !~ 'r'
+}
+@sqlstate 42883
+expect error {
+    operator does not exist: numeric !~ unknown
+}
+
+test match-i-numeric {
+    select 1::numeric ~* 'R'
+}
+@sqlstate 42883
+expect error {
+    operator does not exist: numeric ~\* unknown
+}
+
+test no-match-i-numeric {
+    select 1::numeric !~* 'R'
+}
+@sqlstate 42883
+expect error {
+    operator does not exist: numeric !~\* unknown
+}
+
+test similar-numeric {
+    select 1::numeric similar to 'r'
+}
+@sqlstate 42883
+expect error {
+    operator does not exist: numeric ~ text
+}
+
+test not-similar-numeric {
+    select 1::numeric not similar to 'r'
+}
+@sqlstate 42883
+expect error {
+    operator does not exist: numeric !~ text
+}
+
+test match-bool {
+    select true ~ 'r'
+}
+@sqlstate 42883
+expect error {
+    operator does not exist: boolean ~ unknown
+}
+
+test no-match-bool {
+    select true !~ 'r'
+}
+@sqlstate 42883
+expect error {
+    operator does not exist: boolean !~ unknown
+}
+
+test match-i-bool {
+    select true ~* 'R'
+}
+@sqlstate 42883
+expect error {
+    operator does not exist: boolean ~\* unknown
+}
+
+test no-match-i-bool {
+    select true !~* 'R'
+}
+@sqlstate 42883
+expect error {
+    operator does not exist: boolean !~\* unknown
+}
+
+test similar-bool {
+    select true similar to 'r'
+}
+@sqlstate 42883
+expect error {
+    operator does not exist: boolean ~ text
+}
+
+test not-similar-bool {
+    select true not similar to 'r'
+}
+@sqlstate 42883
+expect error {
+    operator does not exist: boolean !~ text
+}
+
+test match-uuid {
+    select '00000000-0000-0000-0000-000000000001'::uuid ~ 'r'
+}
+@sqlstate 42883
+expect error {
+    operator does not exist: uuid ~ unknown
+}
+
+test no-match-uuid {
+    select '00000000-0000-0000-0000-000000000001'::uuid !~ 'r'
+}
+@sqlstate 42883
+expect error {
+    operator does not exist: uuid !~ unknown
+}
+
+test match-i-uuid {
+    select '00000000-0000-0000-0000-000000000001'::uuid ~* 'R'
+}
+@sqlstate 42883
+expect error {
+    operator does not exist: uuid ~\* unknown
+}
+
+test no-match-i-uuid {
+    select '00000000-0000-0000-0000-000000000001'::uuid !~* 'R'
+}
+@sqlstate 42883
+expect error {
+    operator does not exist: uuid !~\* unknown
+}
+
+test similar-uuid {
+    select '00000000-0000-0000-0000-000000000001'::uuid similar to 'r'
+}
+@sqlstate 42883
+expect error {
+    operator does not exist: uuid ~ text
+}
+
+test not-similar-uuid {
+    select '00000000-0000-0000-0000-000000000001'::uuid not similar to 'r'
+}
+@sqlstate 42883
+expect error {
+    operator does not exist: uuid !~ text
+}
+
+test match-bytea {
+    select 'r'::bytea ~ 'r'
+}
+@sqlstate 42883
+expect error {
+    operator does not exist: bytea ~ unknown
+}
+
+test no-match-bytea {
+    select 'r'::bytea !~ 'r'
+}
+@sqlstate 42883
+expect error {
+    operator does not exist: bytea !~ unknown
+}
+
+test match-i-bytea {
+    select 'r'::bytea ~* 'R'
+}
+@sqlstate 42883
+expect error {
+    operator does not exist: bytea ~\* unknown
+}
+
+test no-match-i-bytea {
+    select 'r'::bytea !~* 'R'
+}
+@sqlstate 42883
+expect error {
+    operator does not exist: bytea !~\* unknown
+}
+
+test similar-bytea {
+    select 'r'::bytea similar to 'r'
+}
+@sqlstate 42883
+expect error {
+    operator does not exist: bytea ~ text
+}
+
+test not-similar-bytea {
+    select 'r'::bytea not similar to 'r'
+}
+@sqlstate 42883
+expect error {
+    operator does not exist: bytea !~ text
+}
+
+test pattern-char {
+    select 'r'::"char" ~ 'r', 'r'::"char" ~ 'p', 'r'::"char" ~ '^[rp]$'
+}
+expect {
+    t|f|t
+}
+
+test pattern-from-column {
+    select 'r'::text ~ x::"char"::text from (select 'r'::"char" x) s
+}
+expect {
+    t
+}
+
+test catalog-relkind {
+    create table t (a int); select relkind ~ 'r', relkind !~ 'r', relkind ~* 'R', relkind similar to '(r|p)' from pg_class where relname = 't'
+}
+expect {
+    t|f|t|t
+}
+
+test filter-catalog {
+    create table t (a int); select relname from pg_class where relname = 't' and relkind ~ '^[rp]$'
+}
+expect {
+    t
+}
+
+test null-operand {
+    select null::"char" ~ 'r', 'r'::"char" ~ null
+}
+expect {
+    |
+}
+
+test regex-two-char {
+    select 'r'::"char" ~ 'r'::"char"
+}
+expect {
+    t
+}
+
+test regex-param-like {
+    select 'abc' ~ 'r'::"char"
+}
+expect {
+    f
+}
+
+test empty-char {
+    select ''::"char" ~ '^$'
+}
+expect {
+    t
+}

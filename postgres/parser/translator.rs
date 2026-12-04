@@ -4346,10 +4346,17 @@ impl PostgreSQLTranslator {
                 // index expressions, where frontend functions cannot.
                 let regex_rhs = if let Some((pattern, escape)) = similar_to_literal_args(rhs_node) {
                     let regex = similar_to_regex(pattern, escape)?;
-                    ast::Expr::Literal(ast::Literal::String(format!(
-                        "'{}'",
-                        regex.replace('\'', "''")
-                    )))
+                    ast::Expr::Cast {
+                        expr: Box::new(ast::Expr::Literal(ast::Literal::String(format!(
+                            "'{}'",
+                            regex.replace('\'', "''")
+                        )))),
+                        type_name: Some(ast::Type {
+                            name: "text".to_string(),
+                            size: None,
+                            array_dimensions: 0,
+                        }),
+                    }
                 } else if self.translating_index.get() {
                     return Err(ParseError::sqlstate(SQLSTATE_FEATURE_NOT_SUPPORTED,
                         "CREATE INDEX supports SIMILAR TO only with a string-literal pattern and ESCAPE".to_string(),
@@ -4449,57 +4456,22 @@ impl PostgreSQLTranslator {
             ));
         };
 
-        let right = if matches!(op_name, "~*" | "!~*") {
-            Box::new(ast::Expr::Binary(
-                Box::new(ast::Expr::Literal(ast::Literal::String(
-                    "'(?i)'".to_string(),
-                ))),
-                ast::Operator::Concat,
-                right,
-            ))
-        } else {
-            right
+        // Handle regex operators, which map to REGEXP expressions
+        let regex = match op_name {
+            "~" => Some((ast::LikeOperator::Regexp, false)),
+            "!~" => Some((ast::LikeOperator::Regexp, true)),
+            "~*" => Some((ast::LikeOperator::RegexpIgnoreCase, false)),
+            "!~*" => Some((ast::LikeOperator::RegexpIgnoreCase, true)),
+            _ => None,
         };
-
-        // Handle regex operators (~, !~) which map to REGEXP expressions
-        match op_name {
-            "~" => {
-                return Ok(ast::Expr::Like {
-                    lhs: left,
-                    not: false,
-                    op: ast::LikeOperator::Regexp,
-                    rhs: right,
-                    escape: None,
-                });
-            }
-            "!~" => {
-                return Ok(ast::Expr::Like {
-                    lhs: left,
-                    not: true,
-                    op: ast::LikeOperator::Regexp,
-                    rhs: right,
-                    escape: None,
-                });
-            }
-            "~*" => {
-                return Ok(ast::Expr::Like {
-                    lhs: left,
-                    not: false,
-                    op: ast::LikeOperator::Regexp,
-                    rhs: right,
-                    escape: None,
-                });
-            }
-            "!~*" => {
-                return Ok(ast::Expr::Like {
-                    lhs: left,
-                    not: true,
-                    op: ast::LikeOperator::Regexp,
-                    rhs: right,
-                    escape: None,
-                });
-            }
-            _ => {}
+        if let Some((op, not)) = regex {
+            return Ok(ast::Expr::Like {
+                lhs: left,
+                not,
+                op,
+                rhs: right,
+                escape: None,
+            });
         }
 
         // PostgreSQL has these operators only for json and jsonb, so they run

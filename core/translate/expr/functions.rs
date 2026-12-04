@@ -73,7 +73,7 @@ pub(super) fn translate_like_base(
         ast::LikeOperator::Match => {
             crate::bail_parse_error!("MATCH requires the 'fts' feature to be enabled")
         }
-        ast::LikeOperator::Regexp => {
+        ast::LikeOperator::Regexp | ast::LikeOperator::RegexpIgnoreCase => {
             if escape.is_some() {
                 crate::bail_parse_error!("wrong number of arguments to function regexp()");
             }
@@ -84,7 +84,18 @@ pub(super) fn translate_like_base(
             let arg_count = 2;
             let start_reg = program.alloc_registers(arg_count);
             // regexp(pattern, haystack) — pattern is rhs, haystack is lhs
-            translate_expr(program, referenced_tables, rhs, start_reg, resolver)?;
+            if *op == ast::LikeOperator::RegexpIgnoreCase {
+                let flagged = ast::Expr::Binary(
+                    Box::new(ast::Expr::Literal(ast::Literal::String(
+                        "'(?i)'".to_string(),
+                    ))),
+                    ast::Operator::Concat,
+                    rhs.clone(),
+                );
+                translate_expr(program, referenced_tables, &flagged, start_reg, resolver)?;
+            } else {
+                translate_expr(program, referenced_tables, rhs, start_reg, resolver)?;
+            }
             translate_expr(program, referenced_tables, lhs, start_reg + 1, resolver)?;
             program.emit_insn(Insn::Function {
                 constant_mask: 0,

@@ -1024,8 +1024,10 @@ pub enum LikeOperator {
     Like,
     /// `MATCH`
     Match,
-    /// `REGEXP`
+    /// `REGEXP`, and PostgreSQL's `~`
     Regexp,
+    /// PostgreSQL's `~*`: `REGEXP` that ignores case
+    RegexpIgnoreCase,
 }
 
 /// SQL operators

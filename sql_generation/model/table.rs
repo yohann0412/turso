@@ -341,7 +341,7 @@ impl SimValue {
                 )
             }
             ast::LikeOperator::Match => todo!(),
-            ast::LikeOperator::Regexp => todo!(),
+            ast::LikeOperator::Regexp | ast::LikeOperator::RegexpIgnoreCase => todo!(),
         }
     }
 

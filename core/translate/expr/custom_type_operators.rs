@@ -538,6 +538,24 @@ fn operator_uses(expr: &mut ast::Expr) -> (Vec<&mut ast::Expr>, Vec<OperatorUse>
             vec![lhs.as_mut(), rhs.as_mut()],
             first_with_each("~~", 1..2),
         ),
+        ast::Expr::Like {
+            lhs,
+            rhs,
+            not,
+            op: op @ (ast::LikeOperator::Regexp | ast::LikeOperator::RegexpIgnoreCase),
+            escape: None,
+        } => {
+            let name = match (op, *not) {
+                (ast::LikeOperator::Regexp, false) => "~",
+                (ast::LikeOperator::Regexp, true) => "!~",
+                (_, false) => "~*",
+                (_, true) => "!~*",
+            };
+            (
+                vec![lhs.as_mut(), rhs.as_mut()],
+                first_with_each(name, 1..2),
+            )
+        }
         // The comparison with the values of a subquery is asked when the
         // subquery is planned: see `in_subquery_collation`.
         ast::Expr::InSelect { .. }
