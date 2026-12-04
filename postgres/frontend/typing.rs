@@ -17,12 +17,8 @@ pub fn type_of(expr: &ast::Expr, typer: &ExprTyper) -> ExprType {
 
 /// `ty` with each engine type replaced by the registered type that PostgreSQL
 /// gives the same values. An engine integer is int4, the integer that the
-/// engine described before.
-///
-/// FIXME(registered-types): The rules that choose the common type of a CASE,
-/// a COALESCE or a UNION are those of SQLite, and give engine types. Once the
-/// dialect chooses every common type, and errors where PostgreSQL does, no
-/// rule gives an engine type and this goes away.
+/// engine described before. A value of no type yet, such as a parameter, stays
+/// `Any`, which the dialect reads as untyped.
 fn registered_equivalent(ty: ExprType, typer: &ExprTyper) -> ExprType {
     match ty {
         ExprType::Builtin(builtin) => match builtin {
@@ -45,14 +41,18 @@ fn registered_equivalent(ty: ExprType, typer: &ExprTyper) -> ExprType {
 fn type_of_expression(expr: &ast::Expr, typer: &ExprTyper) -> ExprType {
     match expr {
         ast::Expr::Literal(literal) => literal_type(literal, typer),
-        // FIXME(registered-types): A column of a catalog that the frontend writes by
-        // hand has the SQLite type of its CREATE TABLE, and its affinity gives the
-        // engine type. Once every catalog declares the types of PostgreSQL, a column
-        // has a registered type, and one that has none is an error.
+        // FIXME(registered-types): A column of a table that this statement does not
+        // list, such as a column that a subquery reads while a clause of the outer
+        // statement is checked, has no type in `ExprTyper`, and the affinity of its
+        // declared type gives an engine type, which `type_of` then replaces by the
+        // registered type of the same storage. That loses int2, int8 and every
+        // other type that shares a storage. The type of a column found by its
+        // table id, in any statement, replaces this, and a column with no type is
+        // an error.
         ast::Expr::Column { table, column, .. } => typer
             .column_reference_type(*table, *column)
             .unwrap_or_else(|| typer.affinity_type(expr)),
-        ast::Expr::RowId { .. } => ExprType::Builtin(BuiltinType::Integer),
+        ast::Expr::RowId { .. } => registered(typer, "int8"),
         ast::Expr::Register { .. } | ast::Expr::Parameter(_) => {
             match typer.column_custom_type(expr) {
                 Some(ty) => ty,
@@ -68,13 +68,14 @@ fn type_of_expression(expr: &ast::Expr, typer: &ExprTyper) -> ExprType {
         ast::Expr::Unary(op, inner) => match op {
             ast::UnaryOperator::Not => registered(typer, "bool"),
             ast::UnaryOperator::BitwiseNot => {
-                custom_operator_type(expr, &[typer.type_of(inner)], typer)
-                    .unwrap_or(ExprType::Builtin(BuiltinType::Integer))
+                let inner_type = typer.type_of(inner);
+                custom_operator_type(expr, core::slice::from_ref(&inner_type), typer)
+                    .unwrap_or(ExprType::Unknown)
             }
             ast::UnaryOperator::Negative => {
                 let inner_type = typer.type_of(inner);
                 custom_operator_type(expr, core::slice::from_ref(&inner_type), typer)
-                    .unwrap_or_else(|| negated_type(inner_type))
+                    .unwrap_or(ExprType::Unknown)
             }
             ast::UnaryOperator::Positive => {
                 unreachable!("without_wrappers looks through unary +")
@@ -150,15 +151,13 @@ fn type_of_expression(expr: &ast::Expr, typer: &ExprTyper) -> ExprType {
         // kind to a CASE or coalesce: `coalesce(CAST(value AS integer),
         // RAISE(ABORT, 'bad'))` is an integer.
         ast::Expr::Raise(..) => ExprType::Null,
-        // Expressions whose value is never a custom-type value. SQLite's affinity
-        // gives their built-in type.
         ast::Expr::FunctionCallStar { name, .. } => {
-            proc_result_type(name.as_str(), 0, typer).unwrap_or_else(|| typer.affinity_type(expr))
+            proc_result_type(name.as_str(), 0, typer).unwrap_or(ExprType::Unknown)
         }
         // `CAST(x AS)`, a SQLite cast with no type name.
         ast::Expr::Cast {
             type_name: None, ..
-        } => typer.affinity_type(expr),
+        } => ExprType::Unknown,
         ast::Expr::Id(name) | ast::Expr::Name(name) => typer.name_type(name.as_str()),
         // Not bound or planned yet: subqueries and `DEFAULT`.
         ast::Expr::Qualified(..)
@@ -221,19 +220,13 @@ fn binary_type(
         | Operator::Divide
         | Operator::Modulus => {
             let types = [typer.type_of(lhs), typer.type_of(rhs)];
-            custom_operator_type(expr, &types, typer).unwrap_or_else(|| {
-                let [lhs_type, rhs_type] = types;
-                arithmetic_type(
-                    &sqlite_operand_type(lhs_type),
-                    &sqlite_operand_type(rhs_type),
-                )
-            })
+            custom_operator_type(expr, &types, typer).unwrap_or(ExprType::Unknown)
         }
         Operator::BitwiseAnd | Operator::BitwiseOr | Operator::LeftShift | Operator::RightShift => {
-            custom_operator_type(expr, &[typer.type_of(lhs), typer.type_of(rhs)], typer)
-                .unwrap_or(ExprType::Builtin(BuiltinType::Integer))
+            let types = [typer.type_of(lhs), typer.type_of(rhs)];
+            custom_operator_type(expr, &types, typer).unwrap_or(ExprType::Unknown)
         }
-        Operator::BitwiseNot => ExprType::Builtin(BuiltinType::Integer),
+        Operator::BitwiseNot => ExprType::Unknown,
         Operator::Equals
         | Operator::NotEquals
         | Operator::Less
@@ -259,19 +252,12 @@ fn binary_type(
             if rhs.is_array() {
                 return rhs;
             }
-            // `||` of two blobs is a blob at runtime (`Value::exec_concat`).
-            if matches!(lhs, ExprType::Builtin(BuiltinType::Blob))
-                && matches!(rhs, ExprType::Builtin(BuiltinType::Blob))
-            {
-                return rhs;
-            }
-            ExprType::Builtin(BuiltinType::Text)
+            registered(typer, "text")
         }
-        // `->` gives the JSON text of what it extracts, or NULL (SQLite's
-        // json.c registers it with JSON_JSON, "Result is always JSON").
-        Operator::ArrowRight => ExprType::Builtin(BuiltinType::Text),
-        // `->>` gives the SQL value it extracts, whose kind varies.
-        Operator::ArrowRightShift => typer.affinity_type(expr),
+        Operator::ArrowRight | Operator::ArrowRightShift => {
+            let types = [typer.type_of(lhs), typer.type_of(rhs)];
+            custom_operator_type(expr, &types, typer).unwrap_or(ExprType::Unknown)
+        }
     }
 }
 
@@ -315,27 +301,21 @@ fn function_type(name: &ast::Name, args: &[Box<ast::Expr>], typer: &ExprTyper) -
         return ty;
     }
     let Ok(Some(func)) = typer.resolve_function(name.as_str(), args.len()) else {
-        return ExprType::Builtin(BuiltinType::Any);
+        return ExprType::Unknown;
     };
     match func {
         Func::Scalar(ScalarFunc::Array) => {
             ExprType::array(common_type(args.iter().map(|arg| arg.as_ref()), typer), 1)
         }
-        Func::Scalar(ScalarFunc::StringToArray) => {
-            ExprType::array(ExprType::Builtin(BuiltinType::Text), 1)
-        }
+        Func::Scalar(ScalarFunc::StringToArray) => ExprType::array(registered(typer, "text"), 1),
         Func::Agg(AggFunc::ArrayAgg) => ExprType::array(
             args.first()
-                .map_or(ExprType::Builtin(BuiltinType::Any), |arg| {
-                    typer.type_of(arg)
-                }),
+                .map_or(ExprType::Unknown, |arg| typer.type_of(arg)),
             1,
         ),
         Func::Window(WindowFunc::FirstValue | WindowFunc::LastValue | WindowFunc::NthValue) => args
             .first()
-            .map_or(ExprType::Builtin(BuiltinType::Any), |arg| {
-                typer.type_of(arg)
-            }),
+            .map_or(ExprType::Unknown, |arg| typer.type_of(arg)),
         func => result_type(func.result_type(), args, typer),
     }
 }
@@ -343,7 +323,7 @@ fn function_type(name: &ast::Name, args: &[Box<ast::Expr>], typer: &ExprTyper) -
 /// The type of a call to a function, from the way its result type follows
 /// from its arguments.
 fn result_type(result_type: ResultType, args: &[Box<ast::Expr>], typer: &ExprTyper) -> ExprType {
-    let any = ExprType::Builtin(BuiltinType::Any);
+    let any = ExprType::Unknown;
     // A call with the wrong number of arguments is reported when it is translated.
     let first_argument = || args.first().map(|arg| typer.type_of(arg));
     match result_type {
@@ -372,7 +352,7 @@ fn result_type(result_type: ResultType, args: &[Box<ast::Expr>], typer: &ExprTyp
         },
         ResultType::AbsOfTheFirstArgument => match first_argument() {
             Some(ExprType::Builtin(BuiltinType::Text | BuiltinType::Blob) | ExprType::Untyped) => {
-                ExprType::Builtin(BuiltinType::Real)
+                registered(typer, "float8")
             }
             // abs of a custom type has the type of `-x`, so numeric's operators
             // still apply to `n + abs(n)`.
@@ -380,8 +360,12 @@ fn result_type(result_type: ResultType, args: &[Box<ast::Expr>], typer: &ExprTyp
             None => any,
         },
         ResultType::RealForARealArgument => {
-            let is_real = |arg: &ast::Expr| {
-                matches!(typer.type_of(arg), ExprType::Builtin(BuiltinType::Real))
+            let is_real = |arg: &ast::Expr| match typer.type_of(arg) {
+                ExprType::Builtin(BuiltinType::Real) => true,
+                ExprType::Custom { type_def, .. } => {
+                    matches!(type_def.name.as_str(), "float4" | "float8")
+                }
+                _ => false,
             };
             // A text or blob is not an exact number, so it is converted to a real.
             let first_is_not_a_number = matches!(
@@ -389,7 +373,7 @@ fn result_type(result_type: ResultType, args: &[Box<ast::Expr>], typer: &ExprTyp
                 Some(ExprType::Builtin(BuiltinType::Text | BuiltinType::Blob))
             );
             if first_is_not_a_number || args.iter().any(|arg| is_real(arg)) {
-                ExprType::Builtin(BuiltinType::Real)
+                registered(typer, "float8")
             } else {
                 any
             }
@@ -406,7 +390,7 @@ fn result_type(result_type: ResultType, args: &[Box<ast::Expr>], typer: &ExprTyp
                     | BuiltinType::Text,
                 )
                 | ExprType::Untyped,
-            ) => ExprType::Builtin(BuiltinType::Text),
+            ) => registered(typer, "text"),
             _ => any,
         },
         ResultType::ElementOfTheFirstArgument => match first_argument() {
@@ -427,11 +411,11 @@ fn declared_return_type(
     typer: &ExprTyper,
 ) -> ExprType {
     match return_type {
-        ReturnType::Integer => ExprType::Builtin(BuiltinType::Integer),
+        ReturnType::Integer => registered(typer, "int4"),
         ReturnType::Boolean => registered(typer, "bool"),
-        ReturnType::Real => ExprType::Builtin(BuiltinType::Real),
-        ReturnType::Text => ExprType::Builtin(BuiltinType::Text),
-        ReturnType::Blob => ExprType::Builtin(BuiltinType::Blob),
+        ReturnType::Real => registered(typer, "float8"),
+        ReturnType::Text => registered(typer, "text"),
+        ReturnType::Blob => registered(typer, "bytea"),
         // A function may name a type created with CREATE TYPE that this
         // schema doesn't have; then nothing is known about its values.
         ReturnType::Custom(type_name) => match typer.schema().get_type_def_unchecked(type_name) {
@@ -448,7 +432,7 @@ fn declared_return_type(
             .iter()
             .map(|arg| typer.type_of(arg))
             .find(ExprType::is_array)
-            .unwrap_or_else(|| ExprType::array(ExprType::Builtin(BuiltinType::Any), 1)),
+            .unwrap_or_else(|| ExprType::array(ExprType::Unknown, 1)),
     }
 }
 
@@ -605,22 +589,16 @@ fn common_scalar_type(a: ExprType, b: ExprType, schema: &Schema) -> ExprType {
     }
 }
 
-/// The type of `-x` and `abs(x)`. Negating a decimal written in the statement
-/// gives a decimal, as `-0.5` is one.
+/// The type of `-x` and `abs(x)`: the type of `x`.
 fn negated_type(ty: ExprType) -> ExprType {
     match ty {
-        ExprType::Builtin(BuiltinType::Decimal) => ty,
+        ExprType::Custom { .. } | ExprType::NotKnownYet => ty,
         ExprType::Builtin(_)
-        | ExprType::Custom { .. }
         | ExprType::Array { .. }
         | ExprType::Untyped
         | ExprType::Null
         | ExprType::Unknown
-        | ExprType::NotKnownYet
-        | ExprType::RowValue => arithmetic_type(
-            &ExprType::Builtin(BuiltinType::Integer),
-            &sqlite_operand_type(ty),
-        ),
+        | ExprType::RowValue => ExprType::Unknown,
     }
 }
 
