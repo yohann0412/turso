@@ -1108,6 +1108,13 @@ fn common_type(types: &[Option<i64>]) -> Option<i64> {
 /// candidate if the candidate is not the preferred type of the category, the
 /// candidate casts implicitly to it in `pg_cast`, and it does not cast back.
 fn select_common_type(types: &[Option<i64>]) -> std::result::Result<i64, [i64; 2]> {
+    select_common_type_with(types, implicitly_casts)
+}
+
+fn select_common_type_with(
+    types: &[Option<i64>],
+    casts: impl Fn(i64, i64) -> bool,
+) -> std::result::Result<i64, [i64; 2]> {
     let mut candidate: Option<i64> = None;
     for &ty in types.iter().flatten() {
         let Some(current) = candidate else {
@@ -1120,14 +1127,17 @@ fn select_common_type(types: &[Option<i64>]) -> std::result::Result<i64, [i64; 2
         if pg_type_category(ty) != pg_type_category(current) {
             return Err([current, ty]);
         }
-        if !is_preferred_type(current)
-            && implicitly_casts(current, ty)
-            && !implicitly_casts(ty, current)
-        {
+        if !is_preferred_type(current) && casts(current, ty) && !casts(ty, current) {
             candidate = Some(ty);
         }
     }
     Ok(candidate.unwrap_or(TEXT))
+}
+
+/// Whether an operand has a type other than oid, so that a call whose common
+/// type is oid casts it.
+pub(crate) fn is_not_oid_operand(operand: &OperandType) -> bool {
+    operand_oid(operand).is_some_and(|(oid, dimensions)| dimensions == 0 && oid != OID)
 }
 
 /// Whether an operand has a type of the string category of `pg_type`: text,
@@ -1157,16 +1167,11 @@ pub(crate) fn common_type_name(
     let Some(types) = checked_operand_types(operands) else {
         return Ok(None);
     };
-    let is_registered_string =
-        |ty: &Checked| ty.engine.is_none() && pg_type_category(ty.oid) == Some("S");
-    if !types.iter().flatten().any(is_registered_string) {
-        return Ok(None);
-    }
     let oids: Vec<Option<i64>> = types
         .iter()
         .map(|ty| ty.as_ref().map(|ty| ty.oid))
         .collect();
-    let chosen = match select_common_type(&oids) {
+    let chosen = match select_common_type_with(&oids, casts_implicitly_in_common_type) {
         Ok(chosen) => chosen,
         Err([first, second]) if types.iter().flatten().all(|ty| ty.engine.is_none()) => {
             return Err(sqlstate_error(
@@ -1210,6 +1215,19 @@ pub(crate) fn common_float_type(operands: &[OperandType]) -> Option<&'static str
         FLOAT8 => Some("float8"),
         _ => None,
     }
+}
+
+/// Whether `pg_cast` has an implicit cast from `from` to `to`.
+fn casts_implicitly_in_pg_cast(from: i64, to: i64) -> bool {
+    turso_pg_catalog::PG_CAST.iter().any(|row| {
+        i64::from(row.castsource) == from
+            && i64::from(row.casttarget) == to
+            && row.castcontext == 'i'
+    })
+}
+
+fn casts_implicitly_in_common_type(from: i64, to: i64) -> bool {
+    implicitly_casts(from, to) || casts_implicitly_in_pg_cast(from, to)
 }
 
 fn casts_implicitly(from: i64, to: i64) -> bool {
