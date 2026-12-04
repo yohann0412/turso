@@ -31,10 +31,6 @@ enum Typed {
     },
     /// A string literal, whose type comes from where it is used.
     Untyped,
-    /// FIXME(registered-types): A parameter, which core types `Any` and the
-    /// dialect reads as untyped. Core gets a type of its own for it, and this
-    /// is then `Untyped`.
-    Parameter,
     Null,
     Unknown,
     NotKnownYet,
@@ -66,8 +62,14 @@ impl Typed {
     fn is_unknown_element(&self) -> bool {
         matches!(
             self,
-            Typed::Parameter | Typed::Null | Typed::Unknown | Typed::NotKnownYet | Typed::RowValue
-        )
+            Typed::Null | Typed::Unknown | Typed::NotKnownYet | Typed::RowValue
+        ) || self.is_pseudo()
+    }
+
+    /// Whether the type is a pseudo-type, which a value has while nothing gives
+    /// it a type, such as a parameter.
+    fn is_pseudo(&self) -> bool {
+        matches!(self, Typed::Registered { type_def, .. } if type_def.is_pseudo)
     }
 
     fn is_domain(&self) -> bool {
@@ -107,7 +109,7 @@ impl Typed {
                 BuiltinType::Text => registered(typer, "text"),
                 BuiltinType::Blob => registered(typer, "bytea"),
                 BuiltinType::Numeric => Typed::Unknown,
-                BuiltinType::Any => Typed::Parameter,
+                BuiltinType::Any => registered(typer, "unknown"),
             },
             ExprType::Untyped => Typed::Untyped,
             ExprType::Null => Typed::Null,
@@ -125,7 +127,6 @@ impl Typed {
                 dimensions,
             } => ExprType::array(element.into_core(), dimensions),
             Typed::Untyped => ExprType::Untyped,
-            Typed::Parameter => ExprType::Builtin(BuiltinType::Any),
             Typed::Null => ExprType::Null,
             Typed::Unknown => ExprType::Unknown,
             Typed::NotKnownYet => ExprType::NotKnownYet,
@@ -598,6 +599,7 @@ fn same_scalar_type(a: Typed, b: Typed, typer: &ExprTyper) -> Typed {
         },
         (custom @ Typed::Registered { .. }, Typed::Untyped)
         | (Typed::Untyped, custom @ Typed::Registered { .. }) => custom,
+        (known, pseudo) | (pseudo, known) if pseudo.is_pseudo() => known,
         (a, b) if a.is_domain() || b.is_domain() => {
             same_scalar_type(a.without_domain(typer), b.without_domain(typer), typer)
         }
@@ -609,12 +611,9 @@ fn same_scalar_type(a: Typed, b: Typed, typer: &ExprTyper) -> Typed {
 fn negated_type(ty: Typed) -> Typed {
     match ty {
         Typed::Registered { .. } | Typed::NotKnownYet => ty,
-        Typed::Array { .. }
-        | Typed::Untyped
-        | Typed::Parameter
-        | Typed::Null
-        | Typed::Unknown
-        | Typed::RowValue => Typed::Unknown,
+        Typed::Array { .. } | Typed::Untyped | Typed::Null | Typed::Unknown | Typed::RowValue => {
+            Typed::Unknown
+        }
     }
 }
 
