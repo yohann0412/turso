@@ -365,16 +365,7 @@ pub(super) fn estimate_rows_per_seek(
                     .count();
                 let range_selectivity: f64 = usable_constraint_refs[eq_prefix_len..]
                     .iter()
-                    .map(|cref| {
-                        let mut sel = 1.0;
-                        if let Some(lb) = cref.lower_bound {
-                            sel *= constraints[lb].selectivity;
-                        }
-                        if let Some(ub) = cref.upper_bound {
-                            sel *= constraints[ub].selectivity;
-                        }
-                        sel
-                    })
+                    .map(|cref| cref.range_selectivity(constraints))
                     .product();
                 return (eq_prefix_rows * range_selectivity).max(1.0)
                     * join_probe_constant_selectivity;
@@ -398,14 +389,7 @@ pub(super) fn estimate_rows_per_seek(
             if let Some(ref eq) = cref.eq {
                 return key_selectivity(&constraints[eq.constraint_pos], eq, key_pos);
             }
-            let mut selectivity = 1.0;
-            if let Some(lower_bound) = cref.lower_bound {
-                selectivity *= constraints[lower_bound].selectivity;
-            }
-            if let Some(upper_bound) = cref.upper_bound {
-                selectivity *= constraints[upper_bound].selectivity;
-            }
-            selectivity
+            cref.range_selectivity(constraints)
         })
         .product();
 
@@ -446,16 +430,7 @@ fn default_rows_for_first_column_of_unique_key(
     }
     let range_selectivity: f64 = usable_constraint_refs[1..]
         .iter()
-        .map(|cref| {
-            let mut selectivity = 1.0;
-            if let Some(lower_bound) = cref.lower_bound {
-                selectivity *= constraints[lower_bound].selectivity;
-            }
-            if let Some(upper_bound) = cref.upper_bound {
-                selectivity *= constraints[upper_bound].selectivity;
-            }
-            selectivity
-        })
+        .map(|cref| cref.range_selectivity(constraints))
         .product();
     Some(
         (DEFAULT_ROWS_PER_FIRST_COLUMN_OF_INDEX * range_selectivity)

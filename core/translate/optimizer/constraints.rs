@@ -1609,6 +1609,13 @@ impl RangeConstraintRef {
     pub(super) fn is_in_key(&self) -> bool {
         self.eq.as_ref().is_some_and(|eq| eq.in_values.is_some())
     }
+
+    /// The fraction of the rows with one key prefix that the range bounds of
+    /// this key column keep. 1.0 for a column with no range bound.
+    pub(super) fn range_selectivity(&self, constraints: &[Constraint]) -> f64 {
+        let bound = |pos: Option<usize>| pos.map_or(1.0, |pos| constraints[pos].selectivity);
+        bound(self.lower_bound) * bound(self.upper_bound)
+    }
 }
 
 /// Find which [Constraint]s are usable for a given join order.
