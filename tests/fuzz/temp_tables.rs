@@ -31,34 +31,12 @@ mod temp_table_fuzz_tests {
         format!("'{prefix}_{}'", helpers::generate_random_text(rng, 8))
     }
 
-    fn sqlite_query_rows_fallible(
-        conn: &rusqlite::Connection,
-        query: &str,
-    ) -> rusqlite::Result<Vec<Vec<Value>>> {
-        let mut stmt = conn.prepare(query)?;
-        let mut rows = stmt.query([])?;
-        let mut results = Vec::new();
-        while let Some(row) = rows.next()? {
-            let mut result = Vec::new();
-            for i in 0.. {
-                let column: Value = match row.get(i) {
-                    Ok(column) => column,
-                    Err(rusqlite::Error::InvalidColumnIndex(_)) => break,
-                    Err(err) => return Err(err),
-                };
-                result.push(column);
-            }
-            results.push(result);
-        }
-        Ok(results)
-    }
-
     fn execute_sqlite_statement_fallible(
         conn: &rusqlite::Connection,
         spec: &StatementSpec,
     ) -> rusqlite::Result<Vec<Vec<Value>>> {
         if spec.returns_rows {
-            sqlite_query_rows_fallible(conn, &spec.sql)
+            helpers::sqlite_query_rows_fallible(conn, &spec.sql)
         } else {
             conn.execute_batch(&spec.sql)?;
             Ok(Vec::new())

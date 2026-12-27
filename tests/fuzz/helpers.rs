@@ -4,7 +4,7 @@ use core_tester::common::{
 };
 use rand::Rng;
 use rand_chacha::ChaCha8Rng;
-use rusqlite::params;
+use rusqlite::{params, types::Value};
 use std::sync::Arc;
 
 /// Read the `FUZZ_MULTIPLIER` env var (default 1.0) and scale `base` by it.
@@ -109,6 +109,29 @@ pub fn assert_outcome_parity<T: std::fmt::Debug, U: std::fmt::Debug>(
             );
         }
     }
+}
+
+/// The rows of `query` in SQLite, or the error of SQLite.
+pub fn sqlite_query_rows_fallible(
+    conn: &rusqlite::Connection,
+    query: &str,
+) -> rusqlite::Result<Vec<Vec<Value>>> {
+    let mut stmt = conn.prepare(query)?;
+    let mut rows = stmt.query([])?;
+    let mut results = Vec::new();
+    while let Some(row) = rows.next()? {
+        let mut result = Vec::new();
+        for i in 0.. {
+            let column: Value = match row.get(i) {
+                Ok(column) => column,
+                Err(rusqlite::Error::InvalidColumnIndex(_)) => break,
+                Err(err) => return Err(err),
+            };
+            result.push(column);
+        }
+        results.push(result);
+    }
+    Ok(results)
 }
 
 /// Execute a statement on both Limbo and SQLite, panicking if either fails.

@@ -6,6 +6,7 @@ pub mod grammar_generator;
 mod helpers;
 pub mod join;
 mod journal_mode;
+mod like_prefix;
 mod mvcc_rowid_allocator;
 mod orderby_collation;
 mod raise;
