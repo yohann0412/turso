@@ -15,7 +15,7 @@ use crate::{
         expr::{
             as_binary_components, bound_to_table, comparison_of, do_comparison_affinity,
             expr_is_volatile, get_expr_affinity, in_list_operands, key_operand, truth_test_rhs,
-            unwrap_parens, walk_expr_mut, Comparison, KeyUse, Rhs, WalkControl,
+            unwrap_parens, walk_expr_mut, Comparison, KeyUse, PrefixRange, Rhs, WalkControl,
         },
         expression_index::{index_expression_position, schema_expr_is},
         plan::{
@@ -131,6 +131,9 @@ pub struct Constraint {
     /// `random()`. A term the loop evaluates for each row then compares the
     /// column with a different value in each row.
     pub(super) constraining_expr_is_volatile: bool,
+    /// The key range of a LIKE or GLOB term with a literal prefix, on a
+    /// column that holds no numbers. Boxed, because few constraints have it.
+    pub(super) prefix_range: Option<Box<PrefixRange>>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -300,11 +303,14 @@ impl Constraint {
 
     /// Whether an index key column can serve this term: a seek compares keys
     /// with the key column's collation, so it must be the collation the term
-    /// compares with (SQLite's `azColl` check in `whereScanNext`).
+    /// compares with (SQLite's `azColl` check in `whereScanNext`), or the
+    /// order of the term's prefix range.
     pub(super) fn index_column_can_serve(&self, index_column: &IndexColumn) -> bool {
-        self.collation
-            .clone()
-            .is_none_or(|collation| collation == index_column.collation)
+        let collation = match &self.prefix_range {
+            Some(range) => Some(&range.collation),
+            None => self.collation.as_ref(),
+        };
+        collation.is_none_or(|collation| *collation == index_column.collation)
     }
 }
 
@@ -382,6 +388,21 @@ impl TableConstraints {
                 )
             });
         }
+    }
+
+    /// Whether the first column of an index can have a prefix range as its key.
+    pub(super) fn has_prefix_range_on_first_key_column(&self) -> bool {
+        self.candidates.iter().any(|candidate| {
+            candidate
+                .refs
+                .iter()
+                .take_while(|cref| cref.index_col_pos == 0)
+                .any(|cref| {
+                    self.constraints[cref.constraint_vec_pos]
+                        .prefix_range
+                        .is_some()
+                })
+        })
     }
 }
 
@@ -1051,6 +1072,17 @@ pub(super) fn table_constraints_from_where_clause(
                     params,
                     is_rowid,
                 );
+                // FIXME: A plan with more than one table does not use a prefix
+                // range yet. A seek key on the probe table of a hash join
+                // removes the hash join, a table with a seek key gets no
+                // automatic index of its own, an automatic index is not in the
+                // order of the range, and the read of the unmatched rows of an
+                // outer join would have to read the range two times.
+                let one_table = table_references.joined_tables().len() == 1;
+                let prefix_range = table_column
+                    .filter(|_| one_table)
+                    .and_then(|column| comparison.prefix_range(column.affinity()))
+                    .map(Box::new);
                 if expr.is_some() {
                     let matching_side = match side {
                         BinaryExprSide::Rhs => "lhs",
@@ -1081,6 +1113,7 @@ pub(super) fn table_constraints_from_where_clause(
                     collation: key_use.collation,
                     typed: key_use.typed,
                     constraining_expr_is_volatile: is_volatile(constraining)?,
+                    prefix_range,
                 });
             }
         }
@@ -1158,6 +1191,7 @@ pub(super) fn table_constraints_from_where_clause(
                         collation: key_use.collation,
                         typed: key_use.typed,
                         constraining_expr_is_volatile: rhs_is_volatile,
+                        prefix_range: None,
                     });
                 }
             }
@@ -1260,6 +1294,7 @@ pub(super) fn table_constraints_from_where_clause(
                         // `x IN (SELECT y ...)`.
                         typed: false,
                         constraining_expr_is_volatile: false,
+                        prefix_range: None,
                     });
                 }
             }
@@ -1270,8 +1305,12 @@ pub(super) fn table_constraints_from_where_clause(
     // A stable partition, not a comparison: comparing two equalities as
     // "less" in both directions is not a valid ordering, and now that `IS`
     // counts as an equality there are more pairs that would hit it.
+    // A term with a prefix range comes last. In a key column its reference
+    // then comes after the references of the equalities, IN lists and
+    // inequalities, and its range is the key of the column only when none
+    // of them is.
     cs.constraints
-        .sort_by_key(|c| !is_equality_operator(c.operator));
+        .sort_by_key(|c| (!is_equality_operator(c.operator), c.prefix_range.is_some()));
 
     // For each constraint we found, add a reference to it for each index that may be able to use it.
     for (i, constraint) in cs.constraints.iter_mut().enumerate() {
@@ -1336,6 +1375,13 @@ pub(super) fn table_constraints_from_where_clause(
                 // collation, so the index serves the term only when that
                 // is the collation the term compares with.
                 if !constraint.index_column_can_serve(&index.columns[position_in_index]) {
+                    continue;
+                }
+                // FIXME: A partial index gets no prefix range yet. The
+                // planner drops a term that the WHERE clause of the index
+                // implies, so the term of the range would not always stay a
+                // filter of the loop. SQLite reads the range there.
+                if constraint.prefix_range.is_some() && index.where_clause.is_some() {
                     continue;
                 }
                 if let Some(table_col_pos) = constraint.table_col_pos {
@@ -1493,6 +1539,10 @@ pub struct RangeConstraintRef {
     pub(super) lower_bound: Option<usize>,
     /// upper bound constraint (either < or <=)
     pub(super) upper_bound: Option<usize>,
+    /// The constraint whose [Constraint::prefix_range] is the range of this
+    /// column. Then `eq`, `lower_bound` and `upper_bound` are None, and the
+    /// term still runs as a filter on each row.
+    pub(super) prefix_range: Option<usize>,
 }
 
 #[derive(Debug, Clone)]
@@ -1592,6 +1642,23 @@ impl RangeConstraintRef {
                 ),
             );
         }
+        if let Some(range) = self
+            .prefix_range
+            .and_then(|pos| constraints[pos].prefix_range.as_deref())
+        {
+            // The key column has TEXT affinity, which changes no text bound
+            // and no BLOB bound.
+            return SeekRangeConstraint::new_range(
+                self.sort_order,
+                self.nulls_order,
+                Some((
+                    ast::Operator::GreaterEquals,
+                    range.lower.clone(),
+                    Affinity::Blob,
+                )),
+                Some((ast::Operator::Less, range.upper.clone(), Affinity::Blob)),
+            );
+        }
         SeekRangeConstraint::new_range(
             self.sort_order,
             self.nulls_order,
@@ -1611,10 +1678,11 @@ impl RangeConstraintRef {
     }
 
     /// The fraction of the rows with one key prefix that the range bounds of
-    /// this key column keep. 1.0 for a column with no range bound.
+    /// this key column keep. 1.0 for a column with no range bound. A prefix
+    /// range keeps the fraction that its term keeps as a filter.
     pub(super) fn range_selectivity(&self, constraints: &[Constraint]) -> f64 {
         let bound = |pos: Option<usize>| pos.map_or(1.0, |pos| constraints[pos].selectivity);
-        bound(self.lower_bound) * bound(self.upper_bound)
+        bound(self.lower_bound) * bound(self.upper_bound) * bound(self.prefix_range)
     }
 }
 
@@ -1691,6 +1759,13 @@ pub(super) fn fill_usable_constraints_for_lhs_mask(
                 // constraints on the same column do not change the seek shape.
                 continue;
             }
+            // A bound that follows a prefix range would be marked as used
+            // by the seek, and the key would not hold it.
+            turso_assert!(
+                usable.last().unwrap().prefix_range.is_none()
+                    || constraints[cref.constraint_vec_pos].prefix_range.is_some(),
+                "a prefix range comes after the other terms of its column"
+            );
             match constraints[cref.constraint_vec_pos]
                 .operator
                 .as_ast_operator()
@@ -1745,6 +1820,7 @@ pub(super) fn fill_usable_constraints_for_lhs_mask(
                 }),
                 lower_bound: None,
                 upper_bound: None,
+                prefix_range: None,
             },
             None => match operator {
                 ConstraintOperator::In {
@@ -1763,7 +1839,24 @@ pub(super) fn fill_usable_constraints_for_lhs_mask(
                     }),
                     lower_bound: None,
                     upper_bound: None,
+                    prefix_range: None,
                 },
+                // No other term makes the key of this column, so the prefix
+                // range of the LIKE or GLOB term does.
+                ConstraintOperator::Like { not: false }
+                    if constraints[cref.constraint_vec_pos].prefix_range.is_some() =>
+                {
+                    RangeConstraintRef {
+                        table_col_pos,
+                        index_col_pos: cref.index_col_pos,
+                        sort_order: cref.sort_order,
+                        nulls_order: cref.nulls_order,
+                        eq: None,
+                        lower_bound: None,
+                        upper_bound: None,
+                        prefix_range: Some(cref.constraint_vec_pos),
+                    }
+                }
                 _ => continue,
             },
             Some(ast::Operator::Greater) | Some(ast::Operator::GreaterEquals) => {
@@ -1775,6 +1868,7 @@ pub(super) fn fill_usable_constraints_for_lhs_mask(
                     eq: None,
                     lower_bound: Some(cref.constraint_vec_pos),
                     upper_bound: None,
+                    prefix_range: None,
                 }
             }
             Some(ast::Operator::Less) | Some(ast::Operator::LessEquals) => RangeConstraintRef {
@@ -1785,6 +1879,7 @@ pub(super) fn fill_usable_constraints_for_lhs_mask(
                 eq: None,
                 lower_bound: None,
                 upper_bound: Some(cref.constraint_vec_pos),
+                prefix_range: None,
             },
             _ => continue,
         };
@@ -1794,7 +1889,8 @@ pub(super) fn fill_usable_constraints_for_lhs_mask(
 }
 
 /// Checks the B-tree prefix rules of [usable_constraints_for_lhs_mask]: the
-/// index columns are 0, 1, 2, ... and only the last column can be a range.
+/// index columns are 0, 1, 2, ... and only the last column can be a range. A
+/// column with a prefix range has no other bound.
 #[cfg(anodized_panic)]
 fn usable_constraints_form_seek_prefix(usable: &[RangeConstraintRef]) -> bool {
     usable
@@ -1802,6 +1898,10 @@ fn usable_constraints_form_seek_prefix(usable: &[RangeConstraintRef]) -> bool {
         .enumerate()
         .all(|(pos, cref)| cref.index_col_pos == pos)
         && usable.iter().rev().skip(1).all(|cref| cref.eq.is_some())
+        && usable.iter().all(|cref| {
+            cref.prefix_range.is_none()
+                || (cref.eq.is_none() && cref.lower_bound.is_none() && cref.upper_bound.is_none())
+        })
 }
 
 pub(super) fn usable_constraints_for_join_order<'a>(
@@ -2583,6 +2683,7 @@ impl AccessMethodSearch<'_, '_> {
             collation,
             typed,
             constraining_expr_is_volatile: is_volatile,
+            prefix_range: None,
         };
 
         Some(AnalyzedTerm {
@@ -2807,6 +2908,7 @@ fn single_constraint_ref(
             Some(ast::Operator::Less | ast::Operator::LessEquals) => Some(0),
             _ => None,
         },
+        prefix_range: None,
     }
 }
 

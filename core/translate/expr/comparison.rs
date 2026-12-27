@@ -8,7 +8,7 @@ use std::borrow::Cow;
 
 use super::{
     as_binary_components, as_typed_any_of_list, as_typed_operator, comparison_affinity,
-    get_expr_affinity, truth_test_rhs,
+    get_expr_affinity, sanitize_string, truth_test_rhs, unwrap_parens,
 };
 use crate::ast;
 use crate::dialect::{DialectTyper, KeyRequirement, Strategy};
@@ -19,7 +19,9 @@ use crate::translate::collate::{
 use crate::translate::expr_context::{ExprContext, ExprProperties};
 use crate::translate::optimizer::constraints::{BinaryExprSide, ConstraintOperator};
 use crate::translate::plan::is_non_null_literal;
+use crate::util::escape_sql_string_literal;
 use crate::vdbe::affinity::Affinity;
+use crate::vdbe::value::pattern_literal_prefix;
 use crate::{turso_assert_eq, Result};
 
 /// A term that compares two values, or a value with each value of a list.
@@ -29,6 +31,8 @@ pub(crate) struct Comparison<'a> {
     pub(in crate::translate) rhs: Rhs<'a>,
     /// How the operands are compared. Private, so that no planner step decides by node kind.
     rule: Rule,
+    /// The operator and the ESCAPE operand of an [ast::Expr::Like]. None for each other term.
+    pattern: Option<(ast::LikeOperator, Option<&'a ast::Expr>)>,
 }
 
 /// The right operand of a [Comparison].
@@ -106,6 +110,21 @@ pub(in crate::translate) struct KeyUse {
     pub(in crate::translate) typed: bool,
 }
 
+/// The keys that can hold a value `x` for which `x LIKE 'abc%'` or `x GLOB 'abc*'` is true, when
+/// `x` is text or a BLOB: `lower <= x < upper` in the order of `collation`, for the two
+/// bounds as text and again for the two bounds as BLOBs. The range can hold other keys, so the
+/// term still tests each row. A number is not in the range, also when the term is true for its
+/// text form.
+#[derive(Debug, Clone, PartialEq)]
+pub(in crate::translate) struct PrefixRange {
+    /// The order in which the bounds hold: BINARY for GLOB, NOCASE for LIKE.
+    pub(in crate::translate) collation: CollationSeq,
+    /// The first key of the range, a string literal.
+    pub(in crate::translate) lower: ast::Expr,
+    /// The first key after the range, a string literal.
+    pub(in crate::translate) upper: ast::Expr,
+}
+
 /// How a hash table finds the pairs of rows for which a [Comparison] is
 /// true. The table keeps `build_key` of each row of one operand, and the
 /// statement looks up `probe_key` of each row of the other operand.
@@ -148,6 +167,7 @@ pub(crate) fn comparison_of(expr: &ast::Expr) -> Result<Option<Comparison<'_>>> 
                 operator,
                 input_collation,
             },
+            pattern: None,
         }));
     }
     if let Some(list) = as_typed_any_of_list(expr) {
@@ -158,6 +178,7 @@ pub(crate) fn comparison_of(expr: &ast::Expr) -> Result<Option<Comparison<'_>>> 
                 operator: list.operator,
                 input_collation: list.input_collation,
             },
+            pattern: None,
         }));
     }
     let Some((lhs, operator, rhs)) = as_binary_components(expr)? else {
@@ -171,6 +192,7 @@ pub(crate) fn comparison_of(expr: &ast::Expr) -> Result<Option<Comparison<'_>>> 
                     lhs,
                     rhs: Rhs::List(Values(ValueList::Engine(rhs))),
                     rule: Rule::Engine(operator.into()),
+                    pattern: None,
                 })
             }
             _ => None,
@@ -186,10 +208,16 @@ pub(crate) fn comparison_of(expr: &ast::Expr) -> Result<Option<Comparison<'_>>> 
     {
         return Ok(None);
     }
+    let pattern = if let ast::Expr::Like { op, escape, .. } = unwrap_parens(expr)? {
+        Some((*op, escape.as_deref()))
+    } else {
+        None
+    };
     Ok(Some(Comparison {
         lhs,
         rhs: Rhs::Value(rhs),
         rule: Rule::Engine(operator),
+        pattern,
     }))
 }
 
@@ -368,6 +396,85 @@ impl<'a> Comparison<'a> {
         }))
     }
 
+    /// The range of keys for a search on the left operand, a column with `key_affinity`, when the
+    /// term is LIKE or GLOB with a string literal as the pattern and the pattern starts with
+    /// characters that match only themselves. None for each other term, and for a column that can
+    /// hold a number: a number matches by its text and is not in the range of that text. Only a
+    /// column with TEXT affinity holds no number.
+    ///
+    /// SQLite makes this range in `isLikeOrGlob`. Here the rules are narrower in some cases, so
+    /// that a search of the range gives the rows of a scan, and so that a term that gives an
+    /// error has no range to hide the error:
+    /// - The prefix stops at a character that is not ASCII. The matchers read a BLOB as UTF-8 and
+    ///   can find such a character in bytes that are not in the range of its UTF-8 form.
+    /// - A pattern that the matchers refuse because of its length has no range.
+    ///
+    /// As in SQLite, an ESCAPE operand that is not one ASCII character, or that is a wildcard,
+    /// gives no range. The prefix also stops at the ESCAPE character, which keeps the rule
+    /// simple. SQLite continues after an escaped ASCII character.
+    pub(in crate::translate) fn prefix_range(&self, key_affinity: Affinity) -> Option<PrefixRange> {
+        let Rule::Engine(ConstraintOperator::Like { not: false }) = self.rule else {
+            return None;
+        };
+        if key_affinity != Affinity::Text {
+            return None;
+        }
+        let literal = |expr: &ast::Expr| match expr {
+            ast::Expr::Literal(ast::Literal::String(text)) if text.starts_with('\'') => {
+                Some(sanitize_string(text))
+            }
+            _ => None,
+        };
+        let Rhs::Value(pattern) = self.rhs else {
+            return None;
+        };
+        let pattern = literal(pattern)?;
+        let (op, escape) = self.pattern?;
+        let (collation, escape) = match (op, escape) {
+            (ast::LikeOperator::Glob, None) => (CollationSeq::BINARY, None),
+            (ast::LikeOperator::Like, None) => (CollationSeq::NOCASE, None),
+            (ast::LikeOperator::Like, Some(escape)) => {
+                let escape = literal(escape)?;
+                let mut chars = escape.chars();
+                match (chars.next(), chars.next()) {
+                    (Some(c), None) if c.is_ascii() && !matches!(c, '\0' | '%' | '_') => {
+                        (CollationSeq::NOCASE, Some(c))
+                    }
+                    _ => return None,
+                }
+            }
+            _ => return None,
+        };
+        let prefix = pattern_literal_prefix(op, &pattern, escape)?;
+        // The upper bound gets the character after the last one, which must be ASCII too.
+        if prefix.is_empty() || prefix.ends_with('\x7F') {
+            return None;
+        }
+        // NOCASE compares a BLOB byte by byte. Of the case variants of the prefix, the one in
+        // upper case has the lowest bytes and the one in lower case the highest, so these two
+        // are the bounds for the BLOB keys. For the text keys the case of the lower bound makes
+        // no difference. The upper bound must be made from lower case: the character after `Z`
+        // is `[`, which NOCASE puts before `z`.
+        let (lower, mut upper) = if collation == CollationSeq::NOCASE {
+            (prefix.to_ascii_uppercase(), prefix.to_ascii_lowercase())
+        } else {
+            (prefix.to_string(), prefix.to_string())
+        };
+        let last = upper.pop().expect("the prefix is not empty");
+        upper.push(char::from(last as u8 + 1));
+        let string_literal = |text: &str| {
+            ast::Expr::Literal(ast::Literal::String(format!(
+                "'{}'",
+                escape_sql_string_literal(text)
+            )))
+        };
+        Some(PrefixRange {
+            collation,
+            lower: string_literal(&lower),
+            upper: string_literal(&upper),
+        })
+    }
+
     /// The collation that the term compares with, or None for a term that does not collate. Fails
     /// when the operands cannot be compared. None for a typed operator.
     /// - `slot`: the caller's cache for the collation. Pass the same slot each time.
@@ -494,6 +601,16 @@ mod tests {
 
     fn binary(lhs: Box<ast::Expr>, operator: ast::Operator, rhs: Box<ast::Expr>) -> ast::Expr {
         ast::Expr::Binary(lhs, operator, rhs)
+    }
+
+    fn like(op: ast::LikeOperator, pattern: &str, escape: Option<&str>) -> ast::Expr {
+        ast::Expr::Like {
+            lhs: text("x"),
+            not: false,
+            op,
+            rhs: text(pattern),
+            escape: escape.map(text),
+        }
     }
 
     /// The use of the operand of `expr` on `key_side` as the key, or None
@@ -647,6 +764,87 @@ mod tests {
                     typed: false,
                 }
             );
+        }
+    }
+
+    #[test]
+    fn like_and_glob_have_the_key_range_of_their_literal_prefix() {
+        use ast::LikeOperator::{Glob, Like, Regexp};
+        // The matchers refuse a pattern of more than 50000 bytes.
+        let longest = format!("{}*", "a".repeat(49999));
+        let too_long = format!("a{longest}");
+        let (lower, upper) = ("a".repeat(49999), format!("{}b", "a".repeat(49998)));
+        // The operator, the pattern and the ESCAPE operand, then the two bounds, or None for
+        // no range. Each text is the inside of a string literal, so `''` is one quote.
+        let cases = [
+            (Glob, "abc*", None, Some(("abc", "abd"))),
+            (Glob, "abc", None, Some(("abc", "abd"))),
+            (Glob, "aBc*", None, Some(("aBc", "aBd"))),
+            (Like, "abc%", None, Some(("ABC", "abd"))),
+            (Like, "aBc", None, Some(("ABC", "abd"))),
+            // The upper bound is the prefix in lower case, then its last character plus one.
+            (Like, "ab@%", None, Some(("AB@", "abA"))),
+            (Like, "abZ%", None, Some(("ABZ", "ab{"))),
+            // A bound can have a quote. The character after `&` is a quote.
+            (Glob, "it''s*", None, Some(("it''s", "it''t"))),
+            (Like, "it''s%", None, Some(("IT''S", "it''t"))),
+            (Glob, "ab&*", None, Some(("ab&", "ab''"))),
+            // A wildcard of the operator ends the prefix. A wildcard of the other one does not.
+            (Glob, "ab?d*", None, Some(("ab", "ac"))),
+            (Glob, "ab[cd]*", None, Some(("ab", "ac"))),
+            (Glob, "a%_*", None, Some(("a%_", "a%`"))),
+            (Like, "ab_d%", None, Some(("AB", "ac"))),
+            (Like, "a*?[%", None, Some(("A*?[", "a*?\\"))),
+            (Glob, "*abc", None, None),
+            (Glob, "?bc*", None, None),
+            (Glob, "[a]bc*", None, None),
+            (Like, "%abc", None, None),
+            (Like, "_bc%", None, None),
+            (Like, "", None, None),
+            (Regexp, "abc", None, None),
+            // The ESCAPE character ends the prefix.
+            (Like, "a\\%b%", Some("\\"), Some(("A", "b"))),
+            (Like, "abxd%", Some("x"), Some(("AB", "ac"))),
+            (Like, "ab''d%", Some("''"), Some(("AB", "ac"))),
+            (Like, "\\%abc%", Some("\\"), None),
+            // An ESCAPE operand that is a wildcard, that is not ASCII, or that the
+            // matcher refuses.
+            (Like, "abc%", Some("%"), None),
+            (Like, "abc%", Some("_"), None),
+            (Like, "abc%", Some("\0"), None),
+            (Like, "abc%", Some("é"), None),
+            (Like, "abc%", Some("xy"), None),
+            (Like, "abc%", Some(""), None),
+            (Glob, "abc*", Some("\\"), None),
+            // A character that is not ASCII ends the prefix, and a NUL does.
+            (Glob, "abé*", None, Some(("ab", "ac"))),
+            (Like, "é%", None, None),
+            (Glob, "ab\0d*", None, Some(("ab", "ac"))),
+            // ASCII has no character after 0x7F for the upper bound.
+            (Glob, "ab\x7F*", None, None),
+            (Glob, "a\x7Fb*", None, Some(("a\x7Fb", "a\x7Fc"))),
+            (Glob, &*longest, None, Some((&*lower, &*upper))),
+            (Glob, &*too_long, None, None),
+        ];
+        for (op, pattern, escape, bounds) in cases {
+            let expr = like(op, pattern, escape);
+            let expected = bounds.map(|(lower, upper)| PrefixRange {
+                collation: match op {
+                    Glob => CollationSeq::BINARY,
+                    _ => CollationSeq::NOCASE,
+                },
+                lower: *text(lower),
+                upper: *text(upper),
+            });
+            let comparison = comparison_of(&expr).unwrap().unwrap();
+            assert_eq!(
+                comparison.prefix_range(Affinity::Text),
+                expected,
+                "{op:?} {pattern:?} ESCAPE {escape:?}"
+            );
+            // A column that can hold a number has no range.
+            assert_eq!(comparison.prefix_range(Affinity::Numeric), None);
+            assert_eq!(comparison.prefix_range(Affinity::Blob), None);
         }
     }
 

@@ -174,6 +174,8 @@ pub(super) struct ChosenBtreeCandidate {
     pub(super) constraint_refs: SmallVec<[RangeConstraintRef; 2]>,
     base_row_count: RowCountEstimate,
     cost: Cost,
+    /// The candidate gives the rows in the order of the order target.
+    gives_order: bool,
 }
 
 impl ChosenBtreeCandidate {
@@ -185,6 +187,7 @@ impl ChosenBtreeCandidate {
             constraint_refs: SmallVec::new(),
             base_row_count,
             cost: Cost(0.0),
+            gives_order: false,
         }
     }
 }
@@ -281,6 +284,7 @@ impl AccessMethodSearch<'_, '_> {
         rhs_table_idx: usize,
         maybe_order_target: Option<&OrderTarget>,
         input_cardinality: f64,
+        prefix_range_as_whole_key: bool,
         best_choice: &mut ChosenBtreeCandidate,
     ) -> Result<bool> {
         let Self {
@@ -383,6 +387,16 @@ impl AccessMethodSearch<'_, '_> {
                 rhs_table_idx,
                 &mut usable_constraint_refs,
             );
+            // A prefix range is the last part of its key. The second search
+            // takes it only as the whole key, because it only takes the place
+            // of a scan.
+            if usable_constraint_refs
+                .last()
+                .is_some_and(|cref| cref.prefix_range.is_some())
+                && (!prefix_range_as_whole_key || usable_constraint_refs.len() > 1)
+            {
+                usable_constraint_refs.pop();
+            }
             if let Some(nth_in_key) = cut {
                 // Without ANALYZE stats, the row count of the key before the
                 // IN column is a guess, and the costs cannot show which key
@@ -637,6 +651,7 @@ impl AccessMethodSearch<'_, '_> {
                 constraint_refs: std::mem::take(&mut usable_constraint_refs),
                 base_row_count: candidate_base_row_count,
                 cost,
+                gives_order: is_index_ordered,
             };
         }
 
@@ -916,6 +931,70 @@ impl AccessMethodSearch<'_, '_> {
 
     /// Return the best B-tree access method, or `None` if `INDEXED BY` leaves no valid method.
     fn find_best_access_method_for_btree(&self) -> Result<Option<AccessMethod>> {
+        let Some((best, best_gives_order)) = self.find_best_access_method_for_btree_keys(false)?
+        else {
+            return Ok(None);
+        };
+        // A prefix range has the same estimate for each prefix, so the costs
+        // cannot compare it with a key of the other terms. It is tried only in
+        // place of a scan.
+        let is_scan = matches!(
+            &best.params,
+            AccessMethodParams::BTreeTable {
+                build_index: false,
+                constraint_refs,
+                ..
+            } if constraint_refs.is_empty()
+        );
+        if !is_scan || !self.rhs_constraints.has_prefix_range_on_first_key_column() {
+            return Ok(Some(best));
+        }
+        let (with_prefix_range, range_gives_order) = self
+            .find_best_access_method_for_btree_keys(true)?
+            .expect("the two searches have the same candidates");
+        // A scan of another index is there for its order or because the index
+        // covers the query. The costs cannot show if the range reads fewer
+        // rows, or that a read in the order of the scan can stop early. A scan
+        // in the order of the statement stays unless the range gives that order.
+        let replaces_scan = match (&best.params, &with_prefix_range.params) {
+            (
+                AccessMethodParams::BTreeTable { index: scanned, .. },
+                AccessMethodParams::BTreeTable {
+                    index: Some(range_index),
+                    constraint_refs,
+                    ..
+                },
+            ) if matches!(constraint_refs.as_slice(), [cref] if cref.prefix_range.is_some()) => {
+                scanned
+                    .as_ref()
+                    .is_none_or(|scanned| Arc::ptr_eq(scanned, range_index))
+                    && (!best_gives_order || range_gives_order)
+            }
+            _ => false,
+        };
+        if !replaces_scan {
+            return Ok(Some(best));
+        }
+        // The estimate of the range is the fixed estimate of LIKE. The access
+        // method keeps the cost and the row estimate of the scan, so that the
+        // choices that read them, such as the join order, stay as for the scan.
+        Ok(Some(AccessMethod {
+            params: with_prefix_range.params,
+            ..best
+        }))
+    }
+
+    /// The best access method of one search, and whether the B-tree candidate
+    /// of the search gives the order target. The bool is the order of that
+    /// candidate also when an automatic index, an IN seek or a multi-index
+    /// method takes its place, so a caller reads it only for a B-tree result.
+    /// With `prefix_range_as_whole_key`, an index can have a prefix range as
+    /// its whole key. Without it, no key has a prefix range. `None` if
+    /// `INDEXED BY` leaves no valid method.
+    fn find_best_access_method_for_btree_keys(
+        &self,
+        prefix_range_as_whole_key: bool,
+    ) -> Result<Option<(AccessMethod, bool)>> {
         let Self {
             planning_context,
             rhs_table,
@@ -943,10 +1022,12 @@ impl AccessMethodSearch<'_, '_> {
             rhs_table_idx,
             maybe_order_target,
             input_cardinality,
+            prefix_range_as_whole_key,
             &mut best,
         )? {
             return Ok(None);
         }
+        let gives_order = best.gives_order;
 
         let access_base_row_count = best.base_row_count;
         let estimated_rows_per_outer_row = if best.constraint_refs.is_empty() {
@@ -1015,6 +1096,11 @@ impl AccessMethodSearch<'_, '_> {
                 },
             },
         };
+        // The second search only puts the prefix range in place of a scan of
+        // the first search, which already compared the other access methods.
+        if prefix_range_as_whole_key {
+            return Ok(Some((best_access_method, gives_order)));
+        }
         let mut best_cost_with_filters =
             cost_with_where_work(&best_access_method, ready_where, input_cardinality, params);
 
@@ -1142,7 +1228,7 @@ impl AccessMethodSearch<'_, '_> {
             // They also check each branch's conditions on rows before the loop
             // checks their row-level security filter.
             if keeps_right_rows || rhs_table.row_filter.is_some() {
-                return Ok(Some(best_access_method));
+                return Ok(Some((best_access_method, gives_order)));
             }
 
             if let Some(multi_idx_method) =
@@ -1159,7 +1245,7 @@ impl AccessMethodSearch<'_, '_> {
             }
 
             if !has_two_local_constraint_terms(rhs_constraints, where_clause) {
-                return Ok(Some(best_access_method));
+                return Ok(Some((best_access_method, gives_order)));
             }
             if let Some(multi_idx_and_method) =
                 self.consider_multi_index_intersection(best_cost_with_filters)?
@@ -1175,7 +1261,7 @@ impl AccessMethodSearch<'_, '_> {
             }
         }
 
-        Ok(Some(best_access_method))
+        Ok(Some((best_access_method, gives_order)))
     }
 
     fn find_best_access_method_for_vtab(

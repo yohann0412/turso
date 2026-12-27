@@ -14,7 +14,7 @@ use super::{
         translate_expr_no_constant_opt, walk_expr, NoConstantOptReason, WalkControl,
     },
     group_by::GroupByMetadata,
-    main_loop::{LeftJoinMetadata, LoopLabels, RightJoinMetadata, SemiAntiJoinMetadata},
+    main_loop::{BlobPass, LeftJoinMetadata, LoopLabels, RightJoinMetadata, SemiAntiJoinMetadata},
     order_by::SortMetadata,
     plan::{
         BitSet, HashJoinType, JoinedTable, NonFromClauseSubquery, Plan, ResultSetColumn,
@@ -1227,6 +1227,9 @@ pub struct TranslateCtx<'a> {
     pub(super) meta_window: Option<Box<WindowMetadata<'a>>>,
     /// Metadata stored during `open_loop` for `Search::InSeek`, consumed by `close_loop`.
     pub(super) meta_in_seeks: SmallVec<[Option<InSeekMetadata>; 1]>,
+    /// For each table whose seek key has a prefix range: the two runs of its
+    /// loop. Stored during `open_loop`, consumed by `close_loop`.
+    pub(super) meta_blob_passes: SmallVec<[Option<BlobPass>; 1]>,
     pub(super) unsafe_testing: bool,
 }
 
@@ -1268,6 +1271,7 @@ impl<'a> TranslateCtx<'a> {
             cdc_cursor_id: None,
             meta_window: None,
             meta_in_seeks: (0..table_count).map(|_| None).collect(),
+            meta_blob_passes: (0..table_count).map(|_| None).collect(),
             unsafe_testing,
         }
     }

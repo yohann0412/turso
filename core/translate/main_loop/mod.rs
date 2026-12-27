@@ -66,6 +66,7 @@ use in_seek::{
 pub(crate) use init::{init_distinct, InitLoop};
 use multi_index::emit_multi_index_scan_loop;
 pub(crate) use open::OpenLoop;
+pub(super) use seek::BlobPass;
 use seek::{InValuesSkip, SeekEmitter};
 
 #[derive(Debug)]

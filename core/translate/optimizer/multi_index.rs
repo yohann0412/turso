@@ -400,8 +400,10 @@ impl<'p> AccessMethodSearch<'_, 'p> {
         let analyze_stats = planning_context.analyze_stats;
         turso_debug_assert!(branch_can_seek(table_constraints));
         let mut chosen = ChosenBtreeCandidate::table_scan(base_row_count);
+        // FIXME: A branch does not use a prefix range in a seek key yet. The
+        // search without prefix range keys keeps the range out of the key.
         let chosen_seek = self
-            .choose_best_btree_candidate(table_constraints, rhs_idx, None, 1.0, &mut chosen)?
+            .choose_best_btree_candidate(table_constraints, rhs_idx, None, 1.0, false, &mut chosen)?
             .then_some(&chosen);
 
         let mut best_branch = chosen_seek

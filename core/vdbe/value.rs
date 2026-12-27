@@ -1,5 +1,6 @@
 use crate::types::TextSubtype;
 use crate::{
+    ast,
     function::MathFunc,
     numeric::{format_float, format_float_for_quote, IntegerText, NullableInteger, Numeric},
     translate::collate::CollationSeq,
@@ -1995,6 +1996,41 @@ fn has_noncharacter(s: &str) -> bool {
 /// The bytes before the first NUL, which ends a LIKE or GLOB operand in SQLite.
 pub(crate) fn sqlite_bytes_prefix(bytes: &[u8]) -> &[u8] {
     &bytes[..first_nul(bytes).unwrap_or(bytes.len())]
+}
+
+/// The characters at the start of a LIKE or GLOB `pattern` that match only
+/// themselves: the ASCII characters before the first wildcard of `op`,
+/// `escape` character or NUL. A value that the pattern matches starts with
+/// them, or for LIKE with the same letters in another case. None for a
+/// pattern that the matchers refuse because of its length.
+#[turso_macros::spec(requires: matches!(op, ast::LikeOperator::Like | ast::LikeOperator::Glob))]
+pub(crate) fn pattern_literal_prefix(
+    op: ast::LikeOperator,
+    pattern: &str,
+    escape: Option<char>,
+) -> Option<&str> {
+    let info = match op {
+        ast::LikeOperator::Like => &LIKE_INFO,
+        ast::LikeOperator::Glob => &GLOB_INFO,
+        ast::LikeOperator::Match | ast::LikeOperator::Regexp => {
+            unreachable!("only LIKE and GLOB have a literal prefix")
+        }
+    };
+    check_like_pattern_length(pattern.as_bytes()).ok()?;
+    let escape = escape.map(u32::from);
+    let end = pattern
+        .bytes()
+        .map(u32::from)
+        .position(|c| {
+            c == 0
+                || c >= 0x80
+                || c == info.match_all
+                || c == info.match_one
+                || info.match_set == Some(c)
+                || escape == Some(c)
+        })
+        .unwrap_or(pattern.len());
+    Some(&pattern[..end])
 }
 
 /// SQLite's limit on the length in bytes of a LIKE or GLOB pattern

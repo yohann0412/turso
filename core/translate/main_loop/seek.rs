@@ -44,6 +44,36 @@ pub(super) struct SeekEmitter<'a, 'plan> {
     in_values_cursor_id: Option<CursorID>,
     /// How a seek that misses skips the IN values that cannot match.
     in_values_skip: Option<InValuesSkip>,
+    /// The two runs of the loop, when the key is a prefix range. Then
+    /// `loop_end` is the label that ends one run.
+    blob_pass: Option<BlobPass>,
+}
+
+/// The two runs of a seek loop over the prefix range of a LIKE or GLOB term
+/// ([SeekDef::repeat_for_blobs]). The bounds of the range are text. One run
+/// reads the text keys of the range. The other run reads its BLOB keys, with
+/// the same bounds as BLOBs. The run that comes first is the one whose keys
+/// the scan meets first, so the rows of the two runs are in the order of the
+/// index.
+pub(in crate::translate) struct BlobPass {
+    /// Holds 1 in the first run and 0 in the second.
+    counter_reg: usize,
+    /// The label of the code that makes the bound of the range and seeks.
+    restart: BranchOffset,
+    /// The label that each exit of one run goes to.
+    range_end: BranchOffset,
+}
+
+impl BlobPass {
+    /// Emit the end of one run: after the first run the loop seeks again,
+    /// after the second it ends.
+    pub(super) fn emit_repeat(&self, program: &mut ProgramBuilder) {
+        program.preassign_label_to_next_insn(self.range_end);
+        program.emit_insn(Insn::DecrJumpZero {
+            reg: self.counter_reg,
+            target_pc: self.restart,
+        });
+    }
 }
 
 /// The loop of the IN values of a seek key, when the IN column is the last
@@ -89,6 +119,7 @@ impl<'a, 'plan> SeekEmitter<'a, 'plan> {
             is_index: seek_index.is_some(),
             in_values_cursor_id: None,
             in_values_skip: None,
+            blob_pass: None,
         }
     }
 
@@ -195,6 +226,7 @@ impl<'a, 'plan> SeekEmitter<'a, 'plan> {
                 }
             }
         }
+        self.emit_blob_bound(self.start_reg);
         let num_regs = self.seek_def.size(&self.seek_def.start);
         // Which key components match NULL rather than comparing with `=`; the
         // seek and the bloom-filter probe keep their "NULL key cannot match"
@@ -332,6 +364,7 @@ impl<'a, 'plan> SeekEmitter<'a, 'plan> {
                     &self.t_ctx.resolver,
                     NoConstantOptReason::RegisterReuse,
                 )?;
+                self.emit_blob_bound(last_reg);
                 if self.seek_index.is_some() {
                     let affinities = index_seek_affinities(self.seek_def, &self.seek_def.end);
                     if affinities.chars().any(|c| c != affinity::SQLITE_AFF_BLOB) {
@@ -532,8 +565,77 @@ impl<'a, 'plan> SeekEmitter<'a, 'plan> {
         skip_label
     }
 
-    pub(super) fn emit(mut self, loop_start: BranchOffset, use_bloom_filter: bool) -> Result<()> {
+    /// Emit the seek and the test that ends the scan. For a key with a prefix
+    /// range, the caller emits [BlobPass::emit_repeat] of the returned value
+    /// after the `Next` or `Prev` of the loop.
+    pub(super) fn emit(
+        mut self,
+        loop_start: BranchOffset,
+        use_bloom_filter: bool,
+    ) -> Result<Option<BlobPass>> {
+        if self.seek_def.repeat_for_blobs {
+            turso_assert!(
+                self.tables.joined_tables().len() == 1
+                    && self.seek_index.is_some_and(|index| !index.ephemeral)
+                    && self.seek_def.prefix.is_empty()
+                    && self.in_values_cursor_id.is_none()
+                    && !use_bloom_filter,
+                "a prefix range is the whole key of a read of an index of the one table of a plan"
+            );
+            // The counter is written each time the loop starts, because a
+            // subquery starts its loop one time for each outer row.
+            let counter_reg = self.program.alloc_register();
+            self.program
+                .add_comment(self.program.offset(), "LIKE loop counter");
+            self.program.emit_int(1, counter_reg);
+            let pass = BlobPass {
+                counter_reg,
+                restart: self.program.allocate_label(),
+                range_end: self.program.allocate_label(),
+            };
+            // Each run computes the bounds of the range again and seeks
+            // again, and its exits go to the end of the run.
+            self.program.preassign_label_to_next_insn(pass.restart);
+            self.loop_end = pass.range_end;
+            self.blob_pass = Some(pass);
+        }
         self.emit_start_bound(use_bloom_filter)?;
-        self.emit_termination(loop_start)
+        self.emit_termination(loop_start)?;
+        Ok(self.blob_pass)
+    }
+
+    /// For a key with a prefix range: in the run that reads the BLOB keys,
+    /// change the text bound in `reg` to a BLOB with the same bytes.
+    fn emit_blob_bound(&mut self, reg: usize) {
+        let Some(pass) = &self.blob_pass else {
+            return;
+        };
+        // The range is the whole key, so it is on the first column.
+        let range_column = &self
+            .seek_index
+            .expect("a prefix range is read in an index")
+            .columns[0];
+        // A BLOB key comes after each text key in an ascending column.
+        let blobs_come_first = (self.seek_def.iter_dir == IterationDirection::Backwards)
+            != (range_column.order == SortOrder::Desc);
+        let keep_text = self.program.allocate_label();
+        self.program.emit_insn(if blobs_come_first {
+            Insn::IfNot {
+                reg: pass.counter_reg,
+                target_pc: keep_text,
+                jump_if_null: false,
+            }
+        } else {
+            Insn::If {
+                reg: pass.counter_reg,
+                target_pc: keep_text,
+                jump_if_null: false,
+            }
+        });
+        self.program.emit_insn(Insn::Cast {
+            reg,
+            affinity: Affinity::Blob,
+        });
+        self.program.preassign_label_to_next_insn(keep_text);
     }
 }

@@ -708,7 +708,8 @@ pub(super) fn emit_table_read_start(
                     if let Some(skip) = in_values_skip {
                         seek_emitter = seek_emitter.with_in_values_skip(skip);
                     }
-                    seek_emitter.emit(loop_start, bloom_filter)?;
+                    t_ctx.meta_blob_passes[joined_table_index] =
+                        seek_emitter.emit(loop_start, bloom_filter)?;
 
                     if let Some(materialized_subquery_storage) = materialized_subquery_storage {
                         let index_cursor_id = index_cursor_id

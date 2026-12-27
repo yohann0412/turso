@@ -4541,6 +4541,72 @@ mod tests {
         assert!(constraint.table_col_pos == Some(1)); // c2
     }
 
+    /// The second search makes the prefix range of `a GLOB 'abc*'` the key of `t1_a`. The
+    /// selectivity of the key counts the term one time: the two bounds of the range come from
+    /// one constraint.
+    #[test]
+    fn prefix_range_key_has_the_selectivity_of_its_term() {
+        let t1 = _create_btree_table("t1", _create_column_list(&["a"], Type::Text));
+        let joined_tables = vec![_create_table_reference(
+            t1,
+            None,
+            TableRefIdCounter::new().next(),
+        )];
+        let mut available_indexes = AvailableIndexes::default();
+        available_indexes.insert_for_table_name(
+            &joined_tables,
+            "t1",
+            VecDeque::from([_create_index("t1_a", "t1", &[("a", 0)], false)]),
+        );
+        let mut where_clause = vec![WhereTerm::from(Expr::Like {
+            lhs: Box::new(_create_column_expr(joined_tables[0].internal_id, 0, false)),
+            not: false,
+            op: ast::LikeOperator::Glob,
+            rhs: Box::new(Expr::Literal(ast::Literal::String("'abc*'".to_string()))),
+            escape: None,
+        })];
+
+        let table_references = TableReferences::new(joined_tables, vec![]);
+        let mut access_methods_arena = Vec::new();
+        let table_constraints = constraints_from_where_clause(
+            &where_clause,
+            &table_references,
+            &available_indexes,
+            &[],
+            &empty_schema(),
+            &DEFAULT_PARAMS,
+            &Resolver::empty_for_tests(),
+        )
+        .unwrap();
+        let base_table_rows = default_base_rows(1);
+        let schema = empty_schema();
+        let BestJoinOrderResult { best_plan, .. } = compute_best_join_order(
+            table_references.joined_tables(),
+            1.0,
+            None,
+            &table_constraints,
+            &base_table_rows,
+            &mut access_methods_arena,
+            &mut where_clause,
+            &[],
+            &[],
+            &DEFAULT_PARAMS,
+            &AnalyzeStats::default(),
+            &available_indexes,
+            &table_references,
+            &schema,
+            &Resolver::empty_for_tests(),
+        )
+        .unwrap()
+        .unwrap();
+
+        let (_, index, constraint_refs) = _as_btree(&access_methods_arena[best_plan.data[0].1]);
+        assert!(index.is_some_and(|index| index.name.as_str() == "t1_a"));
+        assert!(constraint_refs[0].prefix_range.is_some());
+        let selectivity = constraint_refs[0].range_selectivity(&table_constraints[0].constraints);
+        assert!((selectivity - DEFAULT_PARAMS.sel_like).abs() < 1e-9);
+    }
+
     fn _create_column(c: &TestColumn) -> Column {
         Column::new(
             c.name.clone(),

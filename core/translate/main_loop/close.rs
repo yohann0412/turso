@@ -712,6 +712,9 @@ fn emit_table_read_advance(
                     if let Some(meta) = t_ctx.meta_in_seeks[table_index].as_ref() {
                         emit_in_seek_end(program, None, loop_start, meta);
                     }
+                    if let Some(blob_pass) = t_ctx.meta_blob_passes[table_index].as_ref() {
+                        blob_pass.emit_repeat(program);
+                    }
                 }
                 Search::InSeek { index, .. } => {
                     let meta = t_ctx.meta_in_seeks[table_index]

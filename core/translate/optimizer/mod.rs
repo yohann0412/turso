@@ -5015,7 +5015,10 @@ fn build_seek_def_from_constraints(
         })
         .collect();
 
-    let seek_def = build_seek_def(iter_dir, key)?;
+    let mut seek_def = build_seek_def(iter_dir, key)?;
+    seek_def.repeat_for_blobs = constraint_refs
+        .last()
+        .is_some_and(|cref| cref.prefix_range.is_some());
     Ok(seek_def)
 }
 
@@ -5149,6 +5152,7 @@ fn build_seek_def(
         iter_dir,
         start,
         end,
+        repeat_for_blobs: false,
     })
 }
 
@@ -5172,6 +5176,7 @@ fn equality_seek_def(prefix: Vec<SeekRangeConstraint>, iter_dir: IterationDirect
             op: end_op,
             affinity: Affinity::Blob,
         },
+        repeat_for_blobs: false,
     }
 }
 

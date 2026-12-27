@@ -4440,6 +4440,10 @@ pub struct SeekDef {
     pub end: SeekKey,
     /// The direction of the scan that follows the seek.
     pub(super) iter_dir: IterationDirection,
+    /// The range of the last key column is the prefix range of a LIKE or
+    /// GLOB term, so the loop runs one time for the text keys and one time
+    /// for the BLOB keys.
+    pub(super) repeat_for_blobs: bool,
 }
 
 pub(crate) struct SeekDefKeyIterator<'a, T> {

@@ -1,0 +1,347 @@
+# LIKE and GLOB terms with a literal prefix on an indexed column
+# (tursodatabase/turso#9406).
+#
+# `x GLOB 'abc*'` reads the index range `x >= 'abc' AND x < 'abd'` when the
+# index is in BINARY order. `x LIKE 'abc%'` reads the range when the index is
+# in NOCASE order. LIKE and GLOB also match BLOB values, which sort after all
+# text, so the range is read a second time with BLOB bounds.
+#
+# The cases check rows and errors only. The plain cases run in each backend,
+# and CI also runs them in sqlite3. The matrix cases run only in the Rust
+# backend, which compares their rows with its bundled SQLite. The plans are
+# checked in tests/integration/query_processing/test_like_seek.rs, which has
+# copies of the setups below, or in the unit tests of
+# core/translate/expr/comparison.rs.
+
+@database :memory:
+
+# The same keys in a column in BINARY order and in a column in NOCASE order.
+# For each pattern below there are text keys and BLOB keys that match, and
+# keys outside the range. Where the range is wider than the pattern, it has
+# keys that do not match ('abXe' for 'ab?d*', 'ab[' for 'ab@%'). Some BLOBs
+# have the bytes of a matching text in another case ('ABcD', 'ABZ1', 'a%bC'),
+# and x'616263FF' has a byte that is not valid UTF-8. The BLOB 'Ac' matches
+# no pattern; the BLOB pass of a LIKE range on 'ab' reads it.
+# The rows from 40 on fill the INT column n. Row 50 holds a text, which an INT
+# column keeps when it is no number. g_desc and l_desc have the rows of g_asc
+# and l_asc, and an index in DESC order.
+setup rows {
+    CREATE TABLE g_asc(id INTEGER PRIMARY KEY, a TEXT, n INT);
+    CREATE TABLE l_asc(id INTEGER PRIMARY KEY, b TEXT COLLATE NOCASE);
+    INSERT INTO g_asc(id, a) VALUES
+        (1, 'abc'), (2, 'abcd'), (3, 'abcde'), (4, 'ABCz'), (5, 'aBcq'), (6, 'abd'),
+        (7, 'ab'), (8, 'ac'), (9, 'abXd'), (10, 'abXe'), (11, 'ab_d'), (12, 'ab@x'),
+        (13, 'ab['), (14, 'abA'), (15, 'abZq'), (16, 'abz'), (17, 'it''s ok'),
+        (18, 'IT''S'), (19, 'it''t'), (20, 'a%bc'), (21, 'aXbc'), (22, 'zbc'), (23, ''),
+        (24, NULL), (25, x'616263'), (26, x'61626364'), (27, x'41426344'),
+        (28, x'6162636465'), (29, x'616263FF'), (30, x'6162'), (31, x'61625F64'),
+        (32, x'6162407A'), (33, x'61625A'), (34, x'41425A31'), (35, x'4163'),
+        (36, x'69742773206F6B'), (37, x'61256243'), (38, x'FF'), (39, x'');
+    INSERT INTO l_asc SELECT id, a FROM g_asc;
+    INSERT INTO g_asc(id, a, n) VALUES
+        (40, 'abcdf', 5), (41, 'zbc', 5), (42, NULL, 5), (43, 'abcg', 7), (44, 'zz', 1),
+        (45, NULL, 10), (46, NULL, 15), (47, NULL, 100), (48, NULL, 21), (49, NULL, -1),
+        (50, NULL, 'abc');
+    CREATE INDEX g_asc_a ON g_asc(a);
+    CREATE INDEX g_asc_n ON g_asc(n);
+    CREATE INDEX l_asc_b ON l_asc(b);
+    CREATE TABLE g_desc(id INTEGER PRIMARY KEY, a TEXT, n INT);
+    INSERT INTO g_desc SELECT * FROM g_asc;
+    CREATE INDEX g_desc_a ON g_desc(a DESC);
+    CREATE TABLE l_desc(id INTEGER PRIMARY KEY, b TEXT COLLATE NOCASE);
+    INSERT INTO l_desc SELECT * FROM l_asc;
+    CREATE INDEX l_desc_b ON l_desc(b DESC);
+}
+
+# Duplicate keys, and text and BLOB keys with equal bytes.
+setup duplicates {
+    CREATE TABLE dup_asc(id INTEGER PRIMARY KEY, a TEXT);
+    CREATE TABLE dup_desc(id INTEGER PRIMARY KEY, a TEXT);
+    CREATE INDEX dup_asc_a ON dup_asc(a);
+    CREATE INDEX dup_desc_a ON dup_desc(a DESC);
+    INSERT INTO dup_asc VALUES
+        (1, 'abc'), (2, x'616263'), (3, 'abcd'), (4, x'61626364'), (5, 'abc'),
+        (6, x'616263'), (7, 'abcd'), (8, 'abce'), (9, x'6162637A'), (10, 'ab'),
+        (11, x'616264');
+    INSERT INTO dup_desc SELECT * FROM dup_asc;
+}
+
+# The index on `a` does not hold `n`. For the key 'ab-9223372036854775808',
+# abs() of the number after 'ab' fails, and `n > 0` is false. The key of row 5
+# is a BLOB.
+setup written_order {
+    CREATE TABLE w(id INTEGER PRIMARY KEY, a TEXT, n INT);
+    CREATE INDEX w_a ON w(a);
+    INSERT INTO w VALUES
+        (1, 'ab-9223372036854775808', 0), (2, 'abc', 5), (3, 'ab-7', 2), (4, 'zz', 1),
+        (5, x'61622D39', 3);
+}
+
+# In the order of the index, the sum of `n` is the largest integer after
+# 'abc' and overflows at 'abd'. In the order of the rowid, -1 comes before 1.
+setup row_order {
+    CREATE TABLE s(id INTEGER PRIMARY KEY, a TEXT, n INT);
+    CREATE INDEX s_a ON s(a);
+    INSERT INTO s VALUES (1, 'abc', 9223372036854775807), (2, 'abz', -1), (3, 'abd', 1);
+}
+
+# The matrix cases compare the rows with SQLite. With `ORDER BY id` the
+# planner takes the rowid scan, so the order is `+id`; it changes nothing for
+# the one row of `count(*)`. Each term has a different form in letters and
+# digits, because a case name keeps only those.
+# An INT column has no range: a number matches by its text, but the index holds
+# it as a number.
+@setup rows
+@var term {
+    a GLOB 'abcd' | a GLOB 'abc*' | a GLOB 'ab?d*' | a GLOB 'ab[cX]*' |
+    a GLOB 'ab@*' | a GLOB 'abZ*' | a GLOB 'it''s*' | a GLOB '*bc' |
+    n GLOB '1*' | n GLOB 'a*'
+}
+@var result { count(*) | id }
+@var table { g_asc | g_desc }
+matrix glob-rows {
+    SELECT $result FROM $table WHERE $term ORDER BY +id;
+}
+
+# 'ab@%' and 'abZ%' are for the upper bound of the NOCASE range. For 'ab@%' it
+# is 'abA', which NOCASE reads as 'aba'. For 'abZ%' it is 'ab{': a bound 'ab['
+# is before 'abz' in NOCASE order and loses each row. With ESCAPE the prefix
+# stops at the escape character. The terms of the last line have no range:
+# the pattern starts with the escape character, or the escape character is a
+# wildcard.
+@setup rows
+@var term {
+    b LIKE 'abcd' | b LIKE 'abc%' | b LIKE 'ab_d%' | b LIKE 'ab@%' |
+    b LIKE 'abZ%' | b LIKE 'it''s%' | b LIKE '%bc' |
+    b LIKE 'a\%b%' ESCAPE '\' | b LIKE 'abq_d%' ESCAPE 'q' |
+    b LIKE 'xabc%' ESCAPE 'x' | b LIKE 'ab%_d' ESCAPE '%' | b LIKE 'a_%bc' ESCAPE '_'
+}
+@var result { count(*) | id }
+@var table { l_asc | l_desc }
+matrix like-rows {
+    SELECT $result FROM $table WHERE $term ORDER BY +id;
+}
+
+@setup duplicates
+@var table { dup_asc | dup_desc }
+@var direction { ASC | DESC }
+matrix group-by-range-column {
+    SELECT a, count(*) FROM $table WHERE a GLOB 'abc*' GROUP BY a ORDER BY a $direction;
+}
+
+@setup duplicates
+@var table { dup_asc | dup_desc }
+@var aggregates { min(a) | max(a) | min(a), max(a) }
+matrix min-max-of-range-column {
+    SELECT $aggregates FROM $table WHERE a GLOB 'abc*';
+}
+
+# The matrix cases run only in the Rust backend, so these plain cases repeat
+# some of them for sqlite3: a GLOB with `?` and `[..]` after the prefix, a LIKE
+# with `_`, a LIKE with ESCAPE and a GROUP BY on a DESC index.
+# test_like_seek.rs checks their plans.
+@setup rows
+test glob-with-wildcards-after-prefix {
+    SELECT id FROM g_asc WHERE a GLOB 'ab?[cd]*';
+}
+expect unordered {
+    2
+    3
+    9
+    11
+    26
+    28
+    31
+    40
+}
+
+@setup rows
+test like-with-one-character-wildcard {
+    SELECT id FROM l_asc WHERE b LIKE 'ab_d%';
+}
+expect unordered {
+    2
+    3
+    9
+    11
+    26
+    27
+    28
+    31
+}
+
+@setup rows
+test like-with-escape-after-prefix {
+    SELECT id FROM l_asc WHERE b LIKE 'abq_d%' ESCAPE 'q';
+}
+expect unordered {
+    11
+    31
+}
+
+@setup duplicates
+test group-by-desc-index {
+    SELECT typeof(a), CAST(a AS TEXT), count(*) FROM dup_desc WHERE a GLOB 'abc*' GROUP BY a ORDER BY a DESC;
+}
+expect {
+    blob|abcz|1
+    blob|abcd|1
+    blob|abc|2
+    text|abce|1
+    text|abcd|2
+    text|abc|2
+}
+
+# The window function gets the rows in the order of the index, with no sort.
+# Thus the two passes of the range must give the keys in the order of the
+# index: in ASC order the text keys come first, in DESC order the BLOB keys.
+@setup rows
+test window-over-ascending-range {
+    SELECT id, row_number() OVER (ORDER BY a) FROM g_asc WHERE a GLOB 'abc*';
+}
+expect {
+    1|1
+    2|2
+    3|3
+    40|4
+    43|5
+    25|6
+    26|7
+    28|8
+    29|9
+}
+
+@setup rows
+test window-over-descending-range {
+    SELECT id, row_number() OVER (ORDER BY a DESC) FROM g_asc WHERE a GLOB 'abc*';
+}
+expect {
+    29|1
+    28|2
+    26|3
+    25|4
+    43|5
+    40|6
+    3|7
+    2|8
+    1|9
+}
+
+@setup rows
+test window-over-ascending-range-of-desc-index {
+    SELECT id, row_number() OVER (ORDER BY a) FROM g_desc WHERE a GLOB 'abc*';
+}
+expect {
+    1|1
+    2|2
+    3|3
+    40|4
+    43|5
+    25|6
+    26|7
+    28|8
+    29|9
+}
+
+@setup rows
+test window-over-descending-range-of-desc-index {
+    SELECT id, row_number() OVER (ORDER BY a DESC) FROM g_desc WHERE a GLOB 'abc*';
+}
+expect {
+    29|1
+    28|2
+    26|3
+    25|4
+    43|5
+    40|6
+    3|7
+    2|8
+    1|9
+}
+
+# No text key and no BLOB key is in the range of '1%', so the first term, which
+# has a refused ESCAPE operand, tests no row.
+@setup rows
+test empty-range-hides-error-of-other-term {
+    SELECT id FROM l_asc WHERE b LIKE 'abc%' ESCAPE 'xy' AND b LIKE '1%';
+}
+expect {
+}
+
+# The second term has a range with keys, so the first term tests a row.
+@setup rows
+test range-with-rows-shows-error-of-other-term {
+    SELECT id FROM l_asc WHERE b LIKE 'abc%' ESCAPE 'xy' AND b LIKE 'ab%';
+}
+expect error {
+    ESCAPE expression must be a single character
+}
+
+# A term with a refused ESCAPE operand has no range. An empty range would hide
+# the error.
+@setup rows
+test refused-escape-has-no-range {
+    SELECT id FROM l_asc WHERE b LIKE '1%' ESCAPE 'xy';
+}
+expect error {
+    ESCAPE expression must be a single character
+}
+
+# A term that fails on a row of the range gives the error: abs() fails on
+# row 1. range_runs_the_terms_in_the_order_of_a_scan in test_like_seek.rs pins
+# the order of the terms.
+@setup written_order
+test range-shows-error-of-failing-term {
+    SELECT id FROM w WHERE abs(CAST(substr(a, 3) AS INTEGER)) >= 0 AND n > 0 AND a GLOB 'ab*';
+}
+expect error {
+    integer overflow
+}
+
+# sum() adds the rows in the order of the index, as in SQLite. A scan of the
+# table gives no error.
+@setup row_order
+test sum-in-order-of-range-overflows {
+    SELECT sum(n) FROM s WHERE a GLOB 'ab*';
+}
+expect error {
+    integer overflow
+}
+
+# The statements of a trigger have their own plans, and each of them reads a
+# range (trigger_statements_read_the_range in test_like_seek.rs checks it).
+# The UPDATE changes text keys of the range to BLOB keys. It reads all its rows
+# before it writes, so it changes each row one time.
+@setup duplicates
+@requires trigger "uses a trigger"
+test range-in-trigger {
+    CREATE TABLE start(x INT);
+    CREATE TRIGGER write_ranges AFTER INSERT ON start BEGIN
+        UPDATE dup_asc SET a = CAST(a || '!' AS BLOB) WHERE a GLOB 'abc*';
+        DELETE FROM dup_desc WHERE a GLOB 'abcd*';
+    END;
+    INSERT INTO start VALUES (1);
+    SELECT id, typeof(a), CAST(a AS TEXT) FROM dup_asc ORDER BY id;
+    SELECT id FROM dup_desc ORDER BY id;
+}
+expect {
+    1|blob|abc!
+    2|blob|abc!
+    3|blob|abcd!
+    4|blob|abcd!
+    5|blob|abc!
+    6|blob|abc!
+    7|blob|abcd!
+    8|blob|abce!
+    9|blob|abcz!
+    10|text|ab
+    11|blob|abd
+    1
+    2
+    5
+    6
+    8
+    9
+    10
+    11
+}

@@ -199,6 +199,44 @@ SELECT 'Hello' GLOB 'H?llo';   -- 1
 SELECT 'Hello' GLOB 'H[a-z]*'; -- 1 (character class)
 ```
 
+### Index Use for LIKE and GLOB
+
+When the pattern is a string literal that starts with ASCII characters that are not wildcards, such as `'abc%'` or `'abc*'`, a query that reads one table can read a range of an index and not the whole table. A subquery, a view or a CTE that reads one table can do this too, for a pattern in its own `WHERE` clause. These are the conditions:
+
+- The column has TEXT affinity.
+- The column is the first column of an index. For GLOB the index must use the BINARY collation for the column, and for LIKE the NOCASE collation.
+- The range comes from the prefix of the pattern. The prefix stops at the first wildcard, at the first character that is not ASCII, at the ESCAPE character and at a NUL character.
+
+SQLite reads such a range in more cases. Turso reads no range for:
+
+- a join, also when the planner runs a subquery as a join
+- a pattern inside an `OR`, unless each branch has the same pattern term (the planner then takes that term out of the `OR`)
+- a partial index, an index on an expression or on a virtual generated column, and the primary key of a `WITHOUT ROWID` table
+- the function forms `like()` and `glob()`, and a column or a pattern in parentheses or with a `COLLATE` operator
+- a prefix that ends in the character 0x7F
+- a pattern longer than 50000 bytes, which the matcher refuses with an error when it reads a row
+
+Turso also keeps the plan that it has without the pattern in these cases:
+
+- A different term already gives a search, such as a range of the rowid, a term on a different index, an `=` term on a column before the pattern column in the same index, or a bound on the pattern column such as `a > 'abcd'`.
+- The plan scans a different index, for its order or because that index holds each column of the query.
+- The plan scans the table in rowid order because the query needs that order.
+- With ANALYZE statistics, the planner can keep the scan of a small table.
+
+When two pattern terms can use the same index, the first one gives the range. SQLite uses the last one.
+
+A table can have a BINARY and a NOCASE index on the column. When both indexes hold each column of the query and the table has more columns, the plan scans the index that was created last, and the pattern that needs the other index gets no range. A table can also have two indexes that start with the column, such as on `(a)` and on `(a, b)`. When the query needs the order of the longer index and neither index holds each column of the query, the plan keeps its scan if the shorter index was created first.
+
+When the index does not hold each column of the query, the range reads the table row of a key when it first needs a column that the index does not hold. A key that the terms before that point refuse reads no table row, for example a key that the pattern refuses when no term on another column is written before the pattern. When most keys of the range get to that point, the range can be slower than a scan of the table: with keys in random rowid order, from between 5 % and 10 % of the rows. When the index holds each column of the query and almost each key has the prefix, the range can be a little slower than a scan of the index. A statement that stops early, such as one with `LIMIT 1`, reads the keys of the range up to the first row that matches, and that can be more keys than a scan reads rows.
+
+The pattern stays a filter. On each row that it reads, the range runs the same `WHERE` terms as a scan of the table, in the same order: the written order, except that a constant term runs once before the loop, also when it holds a subquery, and a term that holds a subquery and reads a column of the table runs after the others. A term does not run on a row outside the range, so a statement that fails only on such a row gives rows, as in SQLite. As with any index, the order of the rows can change the result of a statement that can fail: an overflow of `sum()`, a `UNIQUE` conflict in an `UPDATE`, or, with `LIMIT`, a term that fails on a row that a scan does not reach. SQLite runs the terms that use only the columns of the index first, so such a statement can give an error in SQLite and rows in Turso, or the opposite.
+
+```sql
+CREATE TABLE users (id INTEGER PRIMARY KEY, name TEXT COLLATE NOCASE);
+CREATE INDEX users_name ON users (name);
+SELECT id FROM users WHERE name LIKE 'ali%';  -- reads a range of users_name
+```
+
 ### REGEXP Operator
 
 The REGEXP operator performs regular expression matching. Requires the regexp extension (loaded by default).
